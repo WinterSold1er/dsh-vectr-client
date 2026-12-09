@@ -31,6 +31,7 @@ import {
   resolveReconnectPolicy,
   startConnection,
   type ConnectionHandle,
+  type ConnectionOutcome,
   type ReconnectConfig,
 } from '@deepseek-ai/dsh-mcp-client/src/connection.ts'
 // P7: these symbols are only exposed via the package SUBPATH
@@ -468,6 +469,79 @@ function createConnectionStatusCell(ctx: Context, label: string): McpStatusCell 
 const MCP_CLOSE_TIMEOUT_MS = 5_000
 
 /**
+ * Upper bound on how long the `agent/created` listener waits for the MAIN
+ * vectr connection to report ready before giving up and letting agent
+ * creation continue.
+ *
+ * The host dispatches `agent/created` serially and awaits every listener
+ * (cordis `serial`), and the agent-loop snapshots the tool set in its first
+ * `preStep()` AFTER the announce. This plugin's main connection registers
+ * under the SAME serverName as the profile-global `mcp-client.vectr`
+ * definitions, so a handshake that lands after that snapshot shadows the
+ * snapshot's definitions with agent-scoped same-name ones and dispatch then
+ * fails the ToolsService reference-integrity check (`unknown tool`).
+ * Awaiting readiness inside the listener closes that window.
+ *
+ * The bound exists because a wedged daemon must NOT be able to stall every
+ * new agent: on expiry the listener logs and continues (fail-open, matching
+ * `failOnStartupError: false`). Throwing from the listener would fail agent
+ * creation outright — strictly worse than a degraded vectr session.
+ *
+ * Exported so the regression spec can pin the exact bound it waits out.
+ */
+export const AGENT_CREATE_READY_TIMEOUT_MS = 5_000
+
+/**
+ * Await the main connection's `ready` inside `agent/created`, bounded by
+ * {@link AGENT_CREATE_READY_TIMEOUT_MS}. NEVER throws: `conn.ready` resolves
+ * (never rejects) by the mcp-client contract, but the race timer and any
+ * unforeseen rejection are both absorbed into a warn-and-continue so a
+ * listener failure can never fail agent creation.
+ *
+ * @param ready - the `ready` promise of the freshly started main connection.
+ * @param warn - warn sink (the plugin loader logger).
+ * @param agentId - session id, for the diagnostic message.
+ * @param cwd - workspace cwd, for the diagnostic message.
+ * @param timeoutMs - wait bound; defaults to the production constant. Exposed
+ *   as a parameter so unit tests can exercise the expiry branch without a
+ *   multi-second wall-clock wait.
+ * @returns `'ready'` when the connection reported ready, `'timed-out'` when
+ *   the bound expired (or the wait failed).
+ */
+async function awaitMainConnectionReady(
+  ready: Promise<ConnectionOutcome>,
+  warn: (message: string) => void,
+  agentId: string,
+  cwd: string,
+  timeoutMs: number = AGENT_CREATE_READY_TIMEOUT_MS,
+): Promise<'ready' | 'timed-out'> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const outcome = await Promise.race([
+      ready.then(() => 'ready' as const),
+      new Promise<'timed-out'>((resolve) => {
+        timer = setTimeout(() => resolve('timed-out'), timeoutMs)
+      }),
+    ])
+    if (outcome === 'timed-out') {
+      warn(
+        `vectr-client: main connection not ready for session ${agentId} (cwd=${cwd}) after ${timeoutMs}ms; ` +
+        `continuing agent creation (fail-open) — vectr tools may register late or not at all`,
+      )
+    }
+    return outcome
+  } catch (error) {
+    // Defense in depth: `ready` resolves by contract, so reaching here means
+    // an implementation change. Fail open with a diagnostic instead of
+    // throwing into the serially-awaited listener.
+    warn(`vectr-client: main connection ready wait failed for session ${agentId} (cwd=${cwd}): ${String(error)}`)
+    return 'timed-out'
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/**
  * Install the vectr MCP connection for one agent. Re-reads the registry on
  * every call so a daemon restart (new port / new pid) is picked up by the next
  * `agent/created` or seed without a Host reload.
@@ -477,6 +551,12 @@ const MCP_CLOSE_TIMEOUT_MS = 5_000
  * @param instancesPath - absolute path of the vectr daemon registry.
  * @param config - resolved plugin configuration.
  * @param agent - the agent whose workspace resolves the daemon port.
+ * @returns the MAIN connection's `ready` promise when THIS call started a new
+ *   main connection (so `agent/created` can await it, bounded), or `undefined`
+ *   on every path that did not — no cwd, no daemon entry, invalid entry,
+ *   already-connected agent, or a synchronous startup failure. Callers on the
+ *   boot-seed path ignore the value (fire-and-forget); the returned promise
+ *   never rejects.
  */
 export function install(
   ctx: Context,
@@ -495,9 +575,14 @@ export function install(
   codebaseHandles?: Map<Agent, ConnectionHandle[]>,
   /** Dynamic working-memory injection; omitted by unit tests that only exercise prompt sections. */
   injector?: HostInjector,
-): void {
+): Promise<ConnectionOutcome> | undefined {
+  // Readiness of the main connection started by THIS call, when one was
+  // started. Kept separate from `handles` so the `agent/created` listener can
+  // await exactly the connection it caused — never a pre-existing one.
+  let mainReady: Promise<ConnectionOutcome> | undefined
+
   // Guard against already-disposed agents immediately at the function entry
-  if (disposed.has(agent)) return
+  if (disposed.has(agent)) return undefined
 
   // Completely decouple prompt injection from daemon connection retry.
   // Prompt injection is guarded solely by !promptFibers.has(agent).
@@ -505,14 +590,14 @@ export function install(
   // If both prompt guidance and main connection are already established, early return.
   // CRITICAL: NEVER early return merely because promptFibers exists, or a failed initial probe
   // will permanently prevent retry / reconnection!
-  if (handles.has(agent) && promptFibers.has(agent)) return
+  if (handles.has(agent) && promptFibers.has(agent)) return undefined
   const cwd = agent.session.header.cwd
   if (cwd === undefined) {
     // A session without a workspace cwd cannot be bound to any vectr daemon.
     // Falling back to process.cwd() would silently bind the agent to the wrong
     // workspace's daemon (or none), so we skip explicitly instead.
     ctx.logger.warn(`vectr-client: no cwd on session ${agent.id}, skipping vectr binding`)
-    return
+    return undefined
   }
   // Re-read the registry on every call (D-7): a daemon restart that rewrote
   // the registry (new port / new pid) is picked up without a Host reload.
@@ -543,7 +628,7 @@ export function install(
   const validEntry = entry !== undefined && isValidInstanceEntry(entry) ? entry : undefined
   if (!hasCodebase({ workspace: cwd, entry: validEntry, codebases })) {
     ctx.logger.info(`vectr-client: no vectr daemon for ${cwd}, skipping`)
-    return
+    return undefined
   }
 
   // Working-memory doctrine ships for every bound daemon: memory is orthogonal
@@ -606,6 +691,12 @@ export function install(
         failOnStartupError: false,
       }, policy, createConnectionStatusCell(ctx, `session ${agent.id}`))
 
+      // Expose THIS call's readiness so the `agent/created` listener can await
+      // it (bounded, fail-open) and keep the registration ahead of the
+      // agent-loop's first tool-set snapshot. The D-1 failure routing below
+      // stays a detached observer — it must not gate anything.
+      mainReady = conn.ready
+
       void conn.ready.then((outcome) => {
         if (outcome.error !== undefined) {
           // D-1: route the failure to the agent-visible channel when one is bound
@@ -667,6 +758,8 @@ export function install(
     const mainEndpoint = validEntry !== undefined ? mcpEndpointKey(validEntry.host, validEntry.port) : undefined
     void installCodebaseConnections(ctx, config, agent, codebasesPath, instances, cwd, disposed, codebaseHandles, mainEndpoint)
   }
+
+  return mainReady
 }
 
 /**
@@ -1218,11 +1311,29 @@ export function apply(ctx: Context, config: Config = {}): void {
     injector.markSource(agent, 'startup')
     injector.prefetchBoot(agent)
   }
-  ctx.on('agent/created', ({ agent, source }) => {
-    install(ctx, handles, promptFibers, instancesPath, resolved, agent, codebasesPath, disposed, codebaseBoundAgents, codebaseHandles, injector)
+  // The listener is async on purpose: the host dispatches `agent/created`
+  // serially through cordis and AWAITS each listener, and the agent-loop
+  // snapshots the tool set in its first preStep() after the announce. Awaiting
+  // the MAIN connection's ready here keeps this plugin's same-serverName
+  // registration ahead of that snapshot (see AGENT_CREATE_READY_TIMEOUT_MS).
+  // Only the main connection is awaited: the codebase connections install()
+  // fires for OTHER workspaces do not participate in this agent's tool-name
+  // window, and every early-return path (no daemon, existing connection)
+  // yields undefined so no latency is added where there is nothing to wait
+  // for. The wait is bounded and fail-open — it never throws into the
+  // serially-awaited dispatch.
+  ctx.on('agent/created', async ({ agent, source }) => {
+    const mainReady = install(ctx, handles, promptFibers, instancesPath, resolved, agent, codebasesPath, disposed, codebaseBoundAgents, codebaseHandles, injector)
     injector.markSource(agent, source)
     injector.prefetchBoot(agent)
-    return undefined
+    if (mainReady !== undefined) {
+      await awaitMainConnectionReady(
+        mainReady,
+        (message) => ctx.logger.warn(message),
+        agent.id,
+        agent.session.header.cwd ?? '<unknown>',
+      )
+    }
   })
   ctx.on('agent/disposed', ({ agent }) => {
     disposed.add(agent)

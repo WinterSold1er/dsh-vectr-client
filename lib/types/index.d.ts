@@ -21,7 +21,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import z from '@deepseek-ai/schemastery';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { SystemPrompt } from '@deepseek-ai/dsh-system-prompt';
-import { type ConnectionHandle, type ReconnectConfig } from '@deepseek-ai/dsh-mcp-client/src/connection.ts';
+import { type ConnectionHandle, type ConnectionOutcome, type ReconnectConfig } from '@deepseek-ai/dsh-mcp-client/src/connection.ts';
 import { type DiscoveredWorkspace } from './workspaces';
 import { type CodebaseDeps, type CodebaseEntry, type CredentialStore, type DaemonAliveProbe, type SpawnRunner, type SshRunner } from './codebases';
 import { type InstancesFile } from './registry';
@@ -228,6 +228,28 @@ export declare const VECTR_GREP_SECTION_ORDER = 1500;
 export declare function getVectrGrepText(serverName?: string): string;
 export declare const VECTR_GREP_SECTION_TEXT: string;
 /**
+ * Upper bound on how long the `agent/created` listener waits for the MAIN
+ * vectr connection to report ready before giving up and letting agent
+ * creation continue.
+ *
+ * The host dispatches `agent/created` serially and awaits every listener
+ * (cordis `serial`), and the agent-loop snapshots the tool set in its first
+ * `preStep()` AFTER the announce. This plugin's main connection registers
+ * under the SAME serverName as the profile-global `mcp-client.vectr`
+ * definitions, so a handshake that lands after that snapshot shadows the
+ * snapshot's definitions with agent-scoped same-name ones and dispatch then
+ * fails the ToolsService reference-integrity check (`unknown tool`).
+ * Awaiting readiness inside the listener closes that window.
+ *
+ * The bound exists because a wedged daemon must NOT be able to stall every
+ * new agent: on expiry the listener logs and continues (fail-open, matching
+ * `failOnStartupError: false`). Throwing from the listener would fail agent
+ * creation outright — strictly worse than a degraded vectr session.
+ *
+ * Exported so the regression spec can pin the exact bound it waits out.
+ */
+export declare const AGENT_CREATE_READY_TIMEOUT_MS = 5000;
+/**
  * Install the vectr MCP connection for one agent. Re-reads the registry on
  * every call so a daemon restart (new port / new pid) is picked up by the next
  * `agent/created` or seed without a Host reload.
@@ -237,6 +259,12 @@ export declare const VECTR_GREP_SECTION_TEXT: string;
  * @param instancesPath - absolute path of the vectr daemon registry.
  * @param config - resolved plugin configuration.
  * @param agent - the agent whose workspace resolves the daemon port.
+ * @returns the MAIN connection's `ready` promise when THIS call started a new
+ *   main connection (so `agent/created` can await it, bounded), or `undefined`
+ *   on every path that did not — no cwd, no daemon entry, invalid entry,
+ *   already-connected agent, or a synchronous startup failure. Callers on the
+ *   boot-seed path ignore the value (fire-and-forget); the returned promise
+ *   never rejects.
  */
 export declare function install(ctx: Context, handles: Map<Agent, ConnectionHandle>, promptFibers: Map<Agent, Fiber>, instancesPath: string, config: Required<Config>, agent: Agent, codebasesPath?: string, 
 /** Agents disposed while their liveness probe is still in flight (see P1 in
@@ -245,7 +273,7 @@ export declare function install(ctx: Context, handles: Map<Agent, ConnectionHand
  * set so callers that do not seed live agents (unit tests) need not pass it. */
 disposed?: WeakSet<Agent>, codebaseBoundAgents?: WeakSet<Agent>, codebaseHandles?: Map<Agent, ConnectionHandle[]>, 
 /** Dynamic working-memory injection; omitted by unit tests that only exercise prompt sections. */
-injector?: HostInjector): void;
+injector?: HostInjector): Promise<ConnectionOutcome> | undefined;
 /**
  * Identity of a vectr daemon endpoint (`host:port`) as it is actually dialled.
  *
