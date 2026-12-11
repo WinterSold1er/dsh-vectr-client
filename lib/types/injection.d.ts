@@ -7,8 +7,12 @@
  * - prompt-anchored recall (`UserPromptSubmit` equivalent) once per turn;
  * - tool-anchored gotcha recall after `edit`/`write`/`bash`, delivered through
  *   `tools/post-execute` `additionalContexts` (the only host seam that can
- *   attach context near a tool call — `tools/pre-execute` can only deny);
- * - compaction lifecycle: snapshot + trigger reset, then a boot re-delivery.
+ *   attach context near a tool call: `tools/pre-execute` is a gate, not a
+ *   channel — its `PreToolDecision` has four states, `allow` / `deny` /
+ *   `cancel` / `ask`, and none of them carries context to the model);
+ * - compaction lifecycle: snapshot + trigger reset, then a boot re-delivery;
+ * - `resume`/`clear` session sources reuse the same session id, so the local
+ *   ledger is cleared and the daemon trigger ledger reset before re-booting.
  *
  * Every network call is bounded and degrades to "inject nothing". Failures
  * never reach the host: three consecutive failures open a 60 s breaker, a
@@ -91,6 +95,26 @@ export interface ToolProbe {
  * @returns the de-duplicated text; `''` when every note was a repeat.
  */
 export declare function dedupeNotes(text: string, delivered: Set<number>): string;
+/** One note block: a marker line plus its marker-less continuation lines. */
+export interface NoteBlock {
+    lines: string[];
+    ids: number[];
+}
+/**
+ * Group recall text into the header lines that precede the first note block
+ * and the note blocks themselves, de-duplicating on the way. A block starts
+ * at a line carrying a `[#N]` marker and absorbs every following marker-less
+ * line; continuation lines are never split off from their block. A block
+ * whose marker line carries an already-delivered id is dropped whole, its
+ * continuation lines included. Ids of kept blocks are added to `delivered`.
+ * @param text - recall output.
+ * @param delivered - session-wide set of note ids already shown to the model.
+ * @returns the header lines and the fresh blocks.
+ */
+export declare function groupNoteBlocks(text: string, delivered: Set<number>): {
+    pre: string[];
+    blocks: NoteBlock[];
+};
 /**
  * Last genuine human message in the claimed step batch. Injected context
  * messages carry a non-`user` source kind, so they never become a recall
@@ -133,6 +157,15 @@ export declare class HostInjector {
     /**
      * A `compact` session source means the conversation was compressed: the next
      * boot recall must carry `post-compaction` and re-deliver notes.
+     *
+     * `resume` and `clear` reuse the same session id (after a host restart or a
+     * cleared conversation), so the local delivery ledger is cleared and the
+     * daemon's trigger ledger is reset too — the daemon buckets by session_id
+     * and would otherwise consider these notes already delivered, returning an
+     * empty boot pack. The reset is fire-and-forget with the compaction budget:
+     * a failure only degrades (one warning), never counts as a recall failure
+     * and never blocks the main flow. `startup` is a fresh ledger and resets
+     * nothing.
      * @param agent - the agent whose session source changed.
      * @param source - session start source.
      */
@@ -179,13 +212,28 @@ export declare class HostInjector {
     private fetchNotes;
     private withTimeout;
     /**
-     * De-duplicate on a staged copy, clamp, then charge the budget. Note ids are
-     * committed to the session ledger only after the text is actually injected
-     * and only for notes that survive clamping, so neither a budget-rejected nor
-     * a truncated-out note is permanently suppressed.
+     * De-duplicate on a staged copy, then fill the budget block by block: the
+     * first block that does not fit under `maxInjectionChars` or the remaining
+     * token budget stops the fill (no skipping ahead to smaller later blocks).
+     * At least one block must fit, otherwise nothing is injected. Note ids are
+     * committed to the session ledger only for blocks actually packed, so a
+     * dropped block leaves no trace and stays eligible for a later turn. Text
+     * without any `[#N]` marker has no block structure and takes the legacy
+     * clamp-and-charge path.
+     * @param state - the session's injection state.
+     * @param text - recall output.
+     * @param header - channel header prepended to the pack.
+     * @param countsTowardTurn - whether to charge the per-turn budget (boot does
+     *   not; prompt and tool packs do).
+     * @returns the text to inject, or `undefined` when nothing fits.
      */
     private accept;
-    /** Cumulative per-turn and per-session token gate (1 token = 4 chars). */
+    /**
+     * Cumulative token gate (1 token = 4 chars). The per-turn cap applies only
+     * when `countsTowardTurn` is set: the boot pack is exempt (the daemon's own
+     * boot branch spends no turn budget), while the per-session cap always
+     * applies.
+     */
     private spend;
     private clamp;
     private message;

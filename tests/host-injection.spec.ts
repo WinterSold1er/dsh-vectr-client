@@ -27,6 +27,7 @@ import {
 import {
   HostInjector,
   dedupeNotes,
+  groupNoteBlocks,
   lastHumanPrompt,
   toolProbe,
   type InjectionConfig,
@@ -466,38 +467,64 @@ describe('pure helpers', () => {
     expect(toolProbe('read', { file_path: 'src/a.ts' })).toBeUndefined()
     expect(toolProbe('edit', {})).toBeUndefined()
   })
+
+  it('groups note blocks, absorbs continuation lines, and drops delivered blocks whole', () => {
+    const delivered = new Set<number>([1])
+    const grouped = groupNoteBlocks('intro line\n[#1] delivered note\ncontinuation of one\n[#2] fresh note\nmore fresh detail', delivered)
+    expect(grouped.pre).toEqual(['intro line'])
+    expect(grouped.blocks).toHaveLength(1)
+    expect(grouped.blocks[0]?.lines).toEqual(['[#2] fresh note', 'more fresh detail'])
+    expect(grouped.blocks[0]?.ids).toEqual([2])
+    expect([...delivered]).toEqual([1, 2])
+
+    // Continuation lines below a dropped block are swallowed, not re-homed.
+    const swallowed = groupNoteBlocks('[#1] delivered\norphan continuation\n[#3] fresh', new Set([1]))
+    expect(swallowed.pre).toEqual([])
+    expect(swallowed.blocks).toHaveLength(1)
+    expect(swallowed.blocks[0]?.lines).toEqual(['[#3] fresh'])
+  })
 })
 
 describe('D2/D3 budget ledger', () => {
-  it('does not consume note ids when a package is rejected by the budget', async () => {
+  it('does not consume note ids when a pack is rejected by the per-turn budget', async () => {
     const agent = makeAgent()
-    const { client } = recordingClient(options =>
-      options.boot === true
-        ? `${'x'.repeat(250)} [#1] over-budget boot note`
-        : '[#1] short prompt note',
-    )
+    const { client } = recordingClient(options => {
+      if (options.hook_event !== 'UserPromptSubmit') return ''
+      return options.query === 'first'
+        ? `${'x'.repeat(1000)} [#1] over-budget prompt note`
+        : '[#1] short prompt note'
+    })
     const { logger } = loggerSpy()
     const injector = new HostInjector({ logger, config: config({ perTurnTokenCap: 40 }), client })
     injector.bind(agent, { host: '127.0.0.1', port: 4242, hasCode: false })
     injector.prefetchBoot(agent)
 
-    const first = await injector.onPreStep(step(agent, []), async () => enter())
-    if (first.kind === 'enter') expect(first.messages).toHaveLength(0)
+    // Turn 1: the prompt pack costs more than the 40-token per-turn cap and
+    // must be dropped whole.
+    const first = await injector.onPreStep(step(agent, [human('first')], 1, 1), async () => enter([human('first')]))
+    if (first.kind === 'enter') {
+      expect(first.messages.filter(message => message.source.kind === 'vectr')).toHaveLength(0)
+    }
 
-    // Next turn: the boot-rejected id must still be eligible for injection.
-    const second = await injector.onPreStep(step(agent, [human('later')], 2, 1), async () => enter([human('later')]))
+    // Next turn: the per-turn budget resets and the rejected id is still
+    // eligible — a rejected pack leaves no trace in the delivery ledger.
+    const second = await injector.onPreStep(step(agent, [human('second')], 2, 1), async () => enter([human('second')]))
     if (second.kind === 'enter') {
       expect(injectedText(second.messages.at(-1))).toContain('[#1] short prompt note')
     }
   })
 
-  it('accumulates cost across boot and prompt packs in the same turn', async () => {
+  it('injects the boot pack despite a tiny per-turn cap and rejects an over-cap prompt pack in the same turn', async () => {
     const agent = makeAgent()
     const { client } = recordingClient(options =>
       options.boot === true ? '[#1] boot note' : '[#2] prompt note',
     )
     const { logger } = loggerSpy()
-    const injector = new HostInjector({ logger, config: config({ perTurnTokenCap: 50 }), client })
+    // The boot pack is exempt from the per-turn budget (daemon-side boot
+    // semantics: spend_turn_budget=False), so a 5-token cap must not block
+    // it. The prompt pack (PROMPT_HEADER 45 chars + note) costs more than the
+    // cap and must be rejected.
+    const injector = new HostInjector({ logger, config: config({ perTurnTokenCap: 5 }), client })
     injector.bind(agent, { host: '127.0.0.1', port: 4242, hasCode: false })
     injector.prefetchBoot(agent)
 
@@ -512,6 +539,156 @@ describe('D2/D3 budget ledger', () => {
     const text = injectedText(vectrMessages[0])
     expect(text).toContain('[#1] boot note')
     expect(text).not.toContain('[#2] prompt note')
+  })
+})
+
+describe('F1 session-source reset (resume/clear)', () => {
+  function resetInjector(
+    notes: string,
+    post: () => Promise<void>,
+  ): { injector: HostInjector; agent: Agent; calls: RecallCall[]; posted: { path: string; body: Record<string, unknown> }[]; warnings: string[] } {
+    const agent = makeAgent()
+    const { client, calls } = recordingClient(notes)
+    const posted: { path: string; body: Record<string, unknown> }[] = []
+    const { logger, warnings } = loggerSpy()
+    const injector = new HostInjector({
+      logger,
+      config: config(),
+      client,
+      post: async (_host, _port, path, body) => { posted.push({ path, body }); await post() },
+    })
+    injector.bind(agent, { host: '127.0.0.1', port: 4242, hasCode: false })
+    return { injector, agent, calls, posted, warnings }
+  }
+
+  for (const source of ['resume', 'clear'] as const) {
+    it(`${source} clears the ledger, resets the daemon trigger ledger, and re-delivers the boot pack`, async () => {
+      const { injector, agent, calls, posted } = resetInjector('directive [#3] · boot note', async () => {})
+      injector.prefetchBoot(agent)
+      const first = await injector.onPreStep(step(agent, [human('hello')]), async () => enter([human('hello')]))
+      if (first.kind !== 'enter') throw new Error('expected enter decision')
+      expect(injectedText(first.messages.at(-1))).toContain('[#3]')
+      expect(posted).toHaveLength(0)
+
+      // The host restarted (or the conversation was cleared) and the same
+      // session id came back under a new agent with this source.
+      injector.markSource(agent, source)
+      expect(posted).toEqual([{ path: '/v1/trigger/reset', body: { session_id: 'agent-1' } }])
+
+      // The boot pack must be re-fetched and re-delivered even though note
+      // #3 was delivered before: the local ledger was cleared.
+      calls.length = 0
+      const second = await injector.onPreStep(step(agent, [human('again')], 2, 1), async () => enter([human('again')]))
+      const bootCall = calls.find(call => call.options.boot === true)
+      expect(bootCall).toBeDefined()
+      expect(bootCall?.options.events).toEqual(['session-start', 'post-compaction'])
+      if (second.kind !== 'enter') throw new Error('expected enter decision')
+      const injected = second.messages.filter(message => message.source.kind === 'vectr')
+      expect(injected.some(message => injectedText(message).includes('[#3]'))).toBe(true)
+    })
+  }
+
+  it('startup keeps the ledger and issues no trigger reset', async () => {
+    const { injector, agent, calls, posted } = resetInjector('directive [#3] · boot note', async () => {})
+    injector.prefetchBoot(agent)
+    await injector.onPreStep(step(agent, [human('hello')]), async () => enter([human('hello')]))
+    expect(posted).toHaveLength(0)
+
+    injector.markSource(agent, 'startup')
+    expect(posted).toHaveLength(0)
+
+    // A second turn must not re-fetch the boot pack (bootDelivered kept) and
+    // note #3 stays deduped.
+    calls.length = 0
+    const second = await injector.onPreStep(step(agent, [human('again')], 2, 1), async () => enter([human('again')]))
+    expect(calls.some(call => call.options.boot === true)).toBe(false)
+    if (second.kind === 'enter') {
+      expect(second.messages.filter(message => message.source.kind === 'vectr')).toHaveLength(0)
+    }
+  })
+
+  it('a failing trigger reset only degrades: one warning, injection still works', async () => {
+    const { injector, agent, posted, warnings } = resetInjector('directive [#3] · boot note', async () => {
+      throw new Error('daemon unreachable')
+    })
+    injector.markSource(agent, 'resume')
+    expect(posted).toHaveLength(1)
+
+    // The failure must surface as a single degrade warning, not as a recall
+    // failure: the breaker ledger is untouched and injection still works.
+    injector.prefetchBoot(agent)
+    const decision = await injector.onPreStep(step(agent, [human('hello')]), async () => enter([human('hello')]))
+    if (decision.kind !== 'enter') throw new Error('expected enter decision')
+    expect(injectedText(decision.messages.at(-1))).toContain('[#3]')
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('daemon unreachable')
+  })
+})
+
+describe('F2b block-wise budget fill', () => {
+  it('stops at the first block that does not fit and never back-fills smaller later blocks', async () => {
+    const agent = makeAgent()
+    // BOOT_HEADER is 142 chars; with a 168-char cap: block 1 (15 chars + 1
+    // separator) reaches 158 and fits; block 2 (39 + 1) would reach 198 and
+    // stops the fill — even though the later 9-char block 3 would fit.
+    const bootPack = `[#1] ${'a'.repeat(10)}\n[#2] ${'b'.repeat(34)}\n[#3] tiny`
+    const { client } = recordingClient(options =>
+      options.boot === true ? bootPack : options.query === 'check' ? '[#2] second note\n[#3] third note' : '')
+    const { logger } = loggerSpy()
+    const injector = new HostInjector({ logger, config: config({ maxInjectionChars: 168 }), client })
+    injector.bind(agent, { host: '127.0.0.1', port: 4242, hasCode: false })
+    injector.prefetchBoot(agent)
+
+    const first = await injector.onPreStep(step(agent, [human('hello')]), async () => enter([human('hello')]))
+    if (first.kind !== 'enter') throw new Error('expected enter decision')
+    const bootText = injectedText(first.messages.at(-1))
+    expect(bootText).toContain('[#1]')
+    expect(bootText).not.toContain('[#2]')
+    expect(bootText).not.toContain('[#3]')
+
+    // Both dropped blocks left no ledger trace: a later prompt recall may
+    // still deliver them.
+    const second = await injector.onPreStep(step(agent, [human('check')], 2, 1), async () => enter([human('check')]))
+    if (second.kind !== 'enter') throw new Error('expected enter decision')
+    const later = injectedText(second.messages.at(-1))
+    expect(later).toContain('[#2] second note')
+    expect(later).toContain('[#3] third note')
+  })
+
+  it('injects nothing when a single block alone exceeds the character cap', async () => {
+    const agent = makeAgent()
+    const { client } = recordingClient(`[#1] ${'a'.repeat(300)}`)
+    const { logger } = loggerSpy()
+    const injector = new HostInjector({ logger, config: config({ maxInjectionChars: 200 }), client })
+    injector.bind(agent, { host: '127.0.0.1', port: 4242, hasCode: false })
+    injector.prefetchBoot(agent)
+
+    const decision = await injector.onPreStep(step(agent, []), async () => enter())
+    if (decision.kind === 'enter') expect(decision.messages).toHaveLength(0)
+  })
+
+  it('keeps continuation lines with their block and swallows them when the block was deduped', async () => {
+    const agent = makeAgent()
+    const { client } = recordingClient(options => {
+      if (options.boot === true) return '[#1] boot note\nextra detail for one'
+      if (options.hook_event === 'UserPromptSubmit') return '[#1] boot note again\norphan continuation'
+      return ''
+    })
+    const { logger } = loggerSpy()
+    const injector = new HostInjector({ logger, config: config(), client })
+    injector.bind(agent, { host: '127.0.0.1', port: 4242, hasCode: false })
+    injector.prefetchBoot(agent)
+
+    const first = await injector.onPreStep(step(agent, [human('hello')]), async () => enter([human('hello')]))
+    if (first.kind !== 'enter') throw new Error('expected enter decision')
+    expect(injectedText(first.messages.at(-1))).toContain('extra detail for one')
+
+    // The recall repeats note #1 plus a continuation line. The delivered
+    // block is dropped whole; its continuation must not survive on its own.
+    const second = await injector.onPreStep(step(agent, [human('again')], 2, 1), async () => enter([human('again')]))
+    if (second.kind === 'enter') {
+      expect(second.messages.some(message => injectedText(message).includes('orphan continuation'))).toBe(false)
+    }
   })
 })
 

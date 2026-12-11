@@ -10,7 +10,9 @@
  *   attach context near a tool call: `tools/pre-execute` is a gate, not a
  *   channel — its `PreToolDecision` has four states, `allow` / `deny` /
  *   `cancel` / `ask`, and none of them carries context to the model);
- * - compaction lifecycle: snapshot + trigger reset, then a boot re-delivery.
+ * - compaction lifecycle: snapshot + trigger reset, then a boot re-delivery;
+ * - `resume`/`clear` session sources reuse the same session id, so the local
+ *   ledger is cleared and the daemon trigger ledger reset before re-booting.
  *
  * Every network call is bounded and degrades to "inject nothing". Failures
  * never reach the host: three consecutive failures open a 60 s breaker, a
@@ -36,6 +38,8 @@ declare module '@deepseek-ai/dsh-llm' {
 export const INJECTION_SOURCE_KIND = 'vectr'
 /** Note-id marker rendered by recall output, e.g. `[#12]`. */
 const NOTE_ID_PATTERN = /\[#(\d+)\]/g
+/** Non-global marker test: does a line carry at least one `[#N]` id? */
+const NOTE_MARKER_PATTERN = /\[#\d+\]/
 /** Failure count that opens the injection breaker. */
 export const BREAKER_FAILURE_LIMIT = 3
 /** Open duration of the first breaker strike. */
@@ -153,6 +157,53 @@ export function dedupeNotes(text: string, delivered: Set<number>): string {
     kept.push(line)
   }
   return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+/** One note block: a marker line plus its marker-less continuation lines. */
+export interface NoteBlock {
+  lines: string[]
+  ids: number[]
+}
+
+/**
+ * Group recall text into the header lines that precede the first note block
+ * and the note blocks themselves, de-duplicating on the way. A block starts
+ * at a line carrying a `[#N]` marker and absorbs every following marker-less
+ * line; continuation lines are never split off from their block. A block
+ * whose marker line carries an already-delivered id is dropped whole, its
+ * continuation lines included. Ids of kept blocks are added to `delivered`.
+ * @param text - recall output.
+ * @param delivered - session-wide set of note ids already shown to the model.
+ * @returns the header lines and the fresh blocks.
+ */
+export function groupNoteBlocks(text: string, delivered: Set<number>): { pre: string[]; blocks: NoteBlock[] } {
+  const pre: string[] = []
+  const blocks: NoteBlock[] = []
+  let current: NoteBlock | undefined
+  let skipping = false
+  for (const line of text.split(/\r?\n/)) {
+    if (NOTE_MARKER_PATTERN.test(line)) {
+      skipping = false
+      const ids = [...line.matchAll(NOTE_ID_PATTERN)]
+        .map(match => Number(match[1]))
+        .filter(id => Number.isInteger(id))
+      if (ids.some(id => delivered.has(id))) {
+        // Drop the whole block; marker-less lines below it are its
+        // continuation and must not survive on their own.
+        current = undefined
+        skipping = true
+        continue
+      }
+      for (const id of ids) delivered.add(id)
+      current = { lines: [line], ids }
+      blocks.push(current)
+    } else if (current !== undefined) {
+      current.lines.push(line)
+    } else if (!skipping) {
+      pre.push(line)
+    }
+  }
+  return { pre, blocks }
 }
 
 /**
@@ -300,13 +351,31 @@ export class HostInjector {
   /**
    * A `compact` session source means the conversation was compressed: the next
    * boot recall must carry `post-compaction` and re-deliver notes.
+   *
+   * `resume` and `clear` reuse the same session id (after a host restart or a
+   * cleared conversation), so the local delivery ledger is cleared and the
+   * daemon's trigger ledger is reset too — the daemon buckets by session_id
+   * and would otherwise consider these notes already delivered, returning an
+   * empty boot pack. The reset is fire-and-forget with the compaction budget:
+   * a failure only degrades (one warning), never counts as a recall failure
+   * and never blocks the main flow. `startup` is a fresh ledger and resets
+   * nothing.
    * @param agent - the agent whose session source changed.
    * @param source - session start source.
    */
   markSource(agent: Agent, source: string): void {
-    if (source !== 'compact') return
+    if (source !== 'compact' && source !== 'resume' && source !== 'clear') return
     const state = this.states.get(agent)
     if (state === undefined) return
+    if (source === 'resume' || source === 'clear') {
+      state.reBootPending = true
+      state.boot = undefined
+      state.bootDelivered = false
+      state.delivered.clear()
+      void this.post(state.host, state.port, '/v1/trigger/reset', { session_id: state.sessionId }, COMPACTION_TIMEOUT_MS)
+        .catch((error: unknown) => { this.degradeState(state, error) })
+      return
+    }
     state.reBootPending = true
     state.boot = undefined
     state.delivered.clear()
@@ -357,7 +426,10 @@ export class HostInjector {
           : await this.withTimeout(state.boot, this.config.bootRecallTimeoutMs, state, 'boot recall')
         state.boot = undefined
         state.bootDelivered = true
-        const fresh = this.accept(state, text, BOOT_HEADER)
+        // The boot pack is exempt from the per-turn budget: like the daemon's
+        // boot branch (`spend_turn_budget=False`), it only counts against the
+        // per-session cap.
+        const fresh = this.accept(state, text, BOOT_HEADER, false)
         if (fresh !== undefined) parts.push(fresh)
       }
       if (payload.step === 1 && payload.turn !== state.lastTurn) {
@@ -500,30 +572,90 @@ export class HostInjector {
   }
 
   /**
-   * De-duplicate on a staged copy, clamp, then charge the budget. Note ids are
-   * committed to the session ledger only after the text is actually injected
-   * and only for notes that survive clamping, so neither a budget-rejected nor
-   * a truncated-out note is permanently suppressed.
+   * De-duplicate on a staged copy, then fill the budget block by block: the
+   * first block that does not fit under `maxInjectionChars` or the remaining
+   * token budget stops the fill (no skipping ahead to smaller later blocks).
+   * At least one block must fit, otherwise nothing is injected. Note ids are
+   * committed to the session ledger only for blocks actually packed, so a
+   * dropped block leaves no trace and stays eligible for a later turn. Text
+   * without any `[#N]` marker has no block structure and takes the legacy
+   * clamp-and-charge path.
+   * @param state - the session's injection state.
+   * @param text - recall output.
+   * @param header - channel header prepended to the pack.
+   * @param countsTowardTurn - whether to charge the per-turn budget (boot does
+   *   not; prompt and tool packs do).
+   * @returns the text to inject, or `undefined` when nothing fits.
    */
-  private accept(state: SessionState, text: string, header: string): string | undefined {
+  private accept(
+    state: SessionState,
+    text: string,
+    header: string,
+    countsTowardTurn = true,
+  ): string | undefined {
     const staged = new Set(state.delivered)
-    const fresh = dedupeNotes(text, staged)
-    if (fresh === '') return undefined
-    const wrapped = this.clamp(`${header}\n\n${fresh}`)
-    if (!this.spend(state, wrapped)) return undefined
-    for (const match of wrapped.matchAll(NOTE_ID_PATTERN)) {
-      const id = Number(match[1])
-      if (Number.isInteger(id)) state.delivered.add(id)
+    const grouped = groupNoteBlocks(text, staged)
+    if (grouped.blocks.length === 0) {
+      // No note structure: nothing to pack block-wise. Fall back to the
+      // whole-text clamp path so prose-only output still respects the hard
+      // character cap.
+      const fresh = grouped.pre.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+      if (fresh === '') return undefined
+      const wrapped = this.clamp(`${header}\n\n${fresh}`)
+      if (!this.spend(state, wrapped, countsTowardTurn)) return undefined
+      for (const match of wrapped.matchAll(NOTE_ID_PATTERN)) {
+        const id = Number(match[1])
+        if (Number.isInteger(id)) state.delivered.add(id)
+      }
+      return wrapped
     }
-    return wrapped
+    const preText = grouped.pre.join('\n')
+    const base = preText === '' ? header : `${header}\n\n${preText}`
+    let chars = base.length
+    let tokens = Math.ceil(chars / 4)
+    const turnLeft = countsTowardTurn ? this.config.perTurnTokenCap - state.turnSpentTokens : Number.POSITIVE_INFINITY
+    const sessionLeft = this.config.perSessionTokenCap - state.spentTokens
+    const cap = this.config.maxInjectionChars
+    const segments: string[] = [base]
+    const packedBlocks: NoteBlock[] = []
+    let dropped = 0
+    for (const [index, block] of grouped.blocks.entries()) {
+      const blockText = block.lines.join('\n')
+      const addChars = 1 + blockText.length
+      const addTokens = Math.ceil(addChars / 4)
+      if (chars + addChars > cap || tokens + addTokens > turnLeft || tokens + addTokens > sessionLeft) {
+        // Stop at the first block that does not fit: later smaller blocks are
+        // not back-filled into its slot.
+        dropped = grouped.blocks.length - index
+        break
+      }
+      chars += addChars
+      tokens += addTokens
+      segments.push(blockText)
+      packedBlocks.push(block)
+    }
+    if (packedBlocks.length === 0) return undefined
+    const packed = segments.join('\n')
+    // Charge the budget only for what was actually packed.
+    if (countsTowardTurn) state.turnSpentTokens += tokens
+    state.spentTokens += tokens
+    for (const block of packedBlocks) {
+      for (const id of block.ids) state.delivered.add(id)
+    }
+    return dropped > 0 ? `${packed}\n… (${dropped} note block(s) skipped: over budget)` : packed
   }
 
-  /** Cumulative per-turn and per-session token gate (1 token = 4 chars). */
-  private spend(state: SessionState, text: string): boolean {
+  /**
+   * Cumulative token gate (1 token = 4 chars). The per-turn cap applies only
+   * when `countsTowardTurn` is set: the boot pack is exempt (the daemon's own
+   * boot branch spends no turn budget), while the per-session cap always
+   * applies.
+   */
+  private spend(state: SessionState, text: string, countsTowardTurn: boolean): boolean {
     const cost = Math.ceil(text.length / 4)
-    if (state.turnSpentTokens + cost > this.config.perTurnTokenCap) return false
+    if (countsTowardTurn && state.turnSpentTokens + cost > this.config.perTurnTokenCap) return false
     if (state.spentTokens + cost > this.config.perSessionTokenCap) return false
-    state.turnSpentTokens += cost
+    if (countsTowardTurn) state.turnSpentTokens += cost
     state.spentTokens += cost
     return true
   }
