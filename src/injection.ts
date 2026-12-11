@@ -11,8 +11,22 @@
  *   channel — its `PreToolDecision` has four states, `allow` / `deny` /
  *   `cancel` / `ask`, and none of them carries context to the model);
  * - compaction lifecycle: snapshot + trigger reset, then a boot re-delivery;
- * - `resume`/`clear` session sources reuse the same session id, so the local
- *   ledger is cleared and the daemon trigger ledger reset before re-booting.
+ * - session identity is generational, process-scoped and binding-scoped:
+ *   every daemon-facing request carries
+ *   `<agent.id>:<procNonce>:<bindToken>:g<N>`, where `procNonce` is a random
+ *   per-process value, `bindToken` is a random per-binding value (a fresh
+ *   one at every `bind()` that creates new state) and N increments at every
+ *   re-arm point (`resume` / `clear` / `compact`). The daemon's per-`session_id`
+ *   ledgers (trigger-fire and turn-injection) SURVIVE a host restart, so any
+ *   reused key would have the re-armed boot pack filtered down to notes
+ *   created after the ledger entry. The three components cover every reuse
+ *   path: the process nonce separates host processes (even when a later
+ *   restart replays the same generation counter), the bind token separates
+ *   bindings of the same agent id inside one process (dispose → rebind
+ *   restarts the generation counter), and the generation counter separates
+ *   successive re-arms within one binding. The local ledger is cleared and
+ *   the OLD generation's trigger ledger is reset before the new-generation
+ *   boot.
  *
  * Every network call is bounded and degrades to "inject nothing". Failures
  * never reach the host: three consecutive failures open a 60 s breaker, a
@@ -22,6 +36,7 @@
  */
 
 import { createUserMessage, type ContextFormed, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { randomUUID } from 'node:crypto'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { PostToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
 import type { RecallOptions } from './domain/types'
@@ -95,6 +110,22 @@ export interface HostInjectorDeps {
   now?: (() => number) | undefined
   post?: PostRequest | undefined
   createMessage?: ((text: string, label: string) => UserMessage) | undefined
+  /**
+   * Process-unique component of the daemon-facing session key. Generated
+   * randomly when omitted (one value per injector, stable for the whole
+   * process); tests inject a fixed value to simulate distinct host processes
+   * deterministically. Never persisted to disk.
+   */
+  procNonce?: string | undefined
+  /**
+   * Factory for the per-binding component of the daemon-facing session key.
+   * Invoked once for every `bind()` that creates NEW session state, so two
+   * bindings of the same agent id (dispose → rebind, DSH's ACP
+   * disconnect/reconnect path) never collide even inside one process.
+   * Random (UUID fragment) when omitted; tests inject a deterministic
+   * factory. Never persisted to disk.
+   */
+  bindToken?: (() => string) | undefined
 }
 
 export interface BindTarget {
@@ -108,6 +139,10 @@ interface SessionState {
   port: number
   hasCode: boolean
   readonly sessionId: string
+  /** Random per-binding token; fixed for one binding, fresh at every rebind. */
+  readonly bindToken: string
+  /** Monotonic session generation, starts at 1; bumps at every re-arm point. */
+  generation: number
   readonly session: object
   boot: Promise<string> | undefined
   bootDelivered: boolean
@@ -280,6 +315,26 @@ function defaultPostRequest(
 }
 
 /**
+ * Default process nonce: a random UUID (dashes stripped, 32 hex chars). One
+ * value per injector instance; two host processes therefore never derive the
+ * same session key for the same agent id, no matter how many resumes or
+ * compactions each of them performed.
+ */
+function defaultProcNonce(): string {
+  return randomUUID().replace(/-/g, '')
+}
+
+/**
+ * Default bind token: 12 random hex chars taken from a fresh UUID. One value
+ * per `bind()` that creates new session state; a disposed-then-rebound agent
+ * (same id, same process — DSH's ACP disconnect/reconnect path) therefore
+ * never re-derives a session key the daemon still has ledgers for.
+ */
+function defaultBindToken(): string {
+  return randomUUID().replace(/-/g, '').slice(0, 12)
+}
+
+/**
  * Owns all dynamic working-memory injection for one plugin instance.
  * Agents are keyed weakly; state dies with the agent.
  */
@@ -292,6 +347,8 @@ export class HostInjector {
   private readonly now: () => number
   private readonly post: PostRequest
   private readonly createMessage: (text: string, label: string) => UserMessage
+  private readonly procNonce: string
+  private readonly bindTokenFactory: () => string
 
   constructor(deps: HostInjectorDeps) {
     this.logger = deps.logger
@@ -299,6 +356,10 @@ export class HostInjector {
     this.client = deps.client ?? new VectrApiClient()
     this.now = deps.now ?? (() => Date.now())
     this.post = deps.post ?? defaultPostRequest
+    this.procNonce = typeof deps.procNonce === 'string' && deps.procNonce !== ''
+      ? deps.procNonce
+      : defaultProcNonce()
+    this.bindTokenFactory = deps.bindToken ?? defaultBindToken
     this.createMessage = deps.createMessage ?? ((text, label) => createUserMessage({
       content: [{ type: 'text', text }],
       source: {
@@ -311,8 +372,13 @@ export class HostInjector {
 
   /**
    * Attach injection state to an agent whose workspace resolved a live daemon.
-   * Idempotent; a rebind after daemon restart refreshes the endpoint but keeps
-   * the session's delivery ledger.
+   * Idempotent: rebinding the SAME agent object refreshes the endpoint but
+   * keeps the session state (delivery ledger included) — the bind token is
+   * not rotated. A rebind AFTER the agent was disposed (DSH's ACP
+   * disconnect/reconnect: `agent/disposed` → `agent/created` with a fresh
+   * object carrying the same id) creates new state with a FRESH bind token,
+   * so the new binding's keys differ from every key the old binding used
+   * even though the process nonce and the generation counter repeat.
    * @param agent - the agent whose turns receive injections.
    * @param target - resolved daemon endpoint and whether an indexed codebase is bound.
    */
@@ -329,6 +395,8 @@ export class HostInjector {
       port: target.port,
       hasCode: target.hasCode,
       sessionId: agent.id,
+      bindToken: this.bindTokenFactory(),
+      generation: 1,
       session: agent.session,
       boot: undefined,
       bootDelivered: false,
@@ -349,17 +417,27 @@ export class HostInjector {
   }
 
   /**
-   * A `compact` session source means the conversation was compressed: the next
-   * boot recall must carry `post-compaction` and re-deliver notes.
+   * Re-arm the boot recall when the session source says the conversation is
+   * starting over: `compact` (compressed), `resume` (host restart) or
+   * `clear` (cleared conversation).
    *
-   * `resume` and `clear` reuse the same session id (after a host restart or a
-   * cleared conversation), so the local delivery ledger is cleared and the
-   * daemon's trigger ledger is reset too — the daemon buckets by session_id
-   * and would otherwise consider these notes already delivered, returning an
-   * empty boot pack. The reset is fire-and-forget with the compaction budget:
-   * a failure only degrades (one warning), never counts as a recall failure
-   * and never blocks the main flow. `startup` is a fresh ledger and resets
-   * nothing.
+   * Every re-arm bumps the session GENERATION, so the re-armed boot (and all
+   * later requests of the new generation) carry a key the daemon has never
+   * seen: the process nonce (`<agent.id>:<procNonce>:…`) already guarantees
+   * that across host restarts, the per-binding token keeps a disposed-then-
+   * rebound agent distinct within one process, and the generation counter
+   * keeps successive re-arms within one binding distinct too. The daemon
+   * buckets its trigger-fire ledger and its turn-injection ledger by
+   * `session_id`, and those ledgers SURVIVE both host restarts and
+   * same-process rebinds, so a reused id would have the boot pack filtered
+   * down to notes created after the ledger entry; a fresh key starts both
+   * ledgers empty. `resume`/`clear` additionally reset the OLD generation's trigger
+   * ledger — fire-and-forget with the compaction budget: a failure only
+   * degrades (one warning), never counts as a recall failure and never blocks
+   * the main flow. The increment happens BEFORE the reset so the reset clears
+   * the old key while the boot uses the new one. `compact` posts no reset
+   * here — the `compaction/start` session event owns the snapshot/reset for
+   * that path. `startup` is a fresh ledger and does nothing.
    * @param agent - the agent whose session source changed.
    * @param source - session start source.
    */
@@ -368,14 +446,19 @@ export class HostInjector {
     const state = this.states.get(agent)
     if (state === undefined) return
     if (source === 'resume' || source === 'clear') {
+      // Increment first so the re-armed boot addresses a brand-new daemon
+      // session; the reset below still clears the OLD generation's ledger.
+      const previousKey = this.sessionKey(state)
+      state.generation += 1
       state.reBootPending = true
       state.boot = undefined
       state.bootDelivered = false
       state.delivered.clear()
-      void this.post(state.host, state.port, '/v1/trigger/reset', { session_id: state.sessionId }, COMPACTION_TIMEOUT_MS)
+      void this.post(state.host, state.port, '/v1/trigger/reset', { session_id: previousKey }, COMPACTION_TIMEOUT_MS)
         .catch((error: unknown) => { this.degradeState(state, error) })
       return
     }
+    state.generation += 1
     state.reBootPending = true
     state.boot = undefined
     state.delivered.clear()
@@ -395,7 +478,7 @@ export class HostInjector {
     state.boot = this.fetchNotes(state, {
       boot: true,
       hook_event: 'SessionStart',
-      session_id: state.sessionId,
+      session_id: this.sessionKey(state),
       events,
     }, this.config.bootRecallTimeoutMs)
   }
@@ -443,7 +526,7 @@ export class HostInjector {
               detail: 'index',
               hook_event: 'UserPromptSubmit',
               events: ['prompt-submit'],
-              session_id: state.sessionId,
+              session_id: this.sessionKey(state),
             }, this.config.promptRecallTimeoutMs),
             this.config.promptRecallTimeoutMs + 100,
             state,
@@ -500,7 +583,9 @@ export class HostInjector {
 
   /**
    * Consume compaction lifecycle events: snapshot + reset the trigger ledger
-   * before compaction, and mark the next boot for re-delivery after it.
+   * before compaction on the OLD generation (the one the daemon currently
+   * knows), then bump the generation so the post-compaction boot re-delivers
+   * on a brand-new one.
    * @param session - the session that appended the event.
    * @param event - the appended session event.
    */
@@ -508,14 +593,16 @@ export class HostInjector {
     const state = this.bySession.get(session)
     if (state === undefined || this.isDisabled(state)) return
     if (event.type === 'compaction/start') {
+      const previousKey = this.sessionKey(state)
+      state.generation += 1
       if (this.config.injectCompactionSnapshot) {
         const label = `pre-compact-auto-${new Date(this.now()).toISOString()}`
-        void this.post(state.host, state.port, '/v1/snapshot', { label, session_id: state.sessionId }, COMPACTION_TIMEOUT_MS)
+        void this.post(state.host, state.port, '/v1/snapshot', { label, session_id: previousKey }, COMPACTION_TIMEOUT_MS)
           .catch((error: unknown) => { this.degradeState(state, error) })
       }
       // The trigger ledger reset must always run: it is what lets the
       // post-compaction boot recall fire again.
-      void this.post(state.host, state.port, '/v1/trigger/reset', { session_id: state.sessionId }, COMPACTION_TIMEOUT_MS)
+      void this.post(state.host, state.port, '/v1/trigger/reset', { session_id: previousKey }, COMPACTION_TIMEOUT_MS)
         .catch((error: unknown) => { this.degradeState(state, error) })
       return
     }
@@ -549,6 +636,25 @@ export class HostInjector {
       this.noteFailure(state, String(error))
       return ''
     }
+  }
+
+  /**
+   * Derive the daemon-facing session key for the current binding and
+   * generation: `<agent.id>:<procNonce>:<bindToken>:g<N>`. The daemon treats
+   * `session_id` as an opaque bucket key (per-session ledgers, scope
+   * enforcement, budgets — no format assumptions). The three components
+   * together make every key one the daemon has never seen, covering all
+   * three reuse paths: the process nonce separates host processes (the
+   * daemon's ledgers SURVIVE a host restart, so a plain `agent.id:gN`
+   * would collide with the previous process's ledgers from the second
+   * restart onward), the bind token separates bindings of the same agent id
+   * inside one process (dispose → rebind restarts the generation counter),
+   * and the generation counter separates successive re-arms within one
+   * binding. Nothing is persisted; the total length stays far below any
+   * plausible key limit (agent id + 32-char nonce + 12-char token + `:gN`).
+   */
+  private sessionKey(state: SessionState): string {
+    return `${state.sessionId}:${this.procNonce}:${state.bindToken}:g${state.generation}`
   }
 
   private async withTimeout(

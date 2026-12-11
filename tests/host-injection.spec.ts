@@ -196,7 +196,7 @@ describe('G2 boot recall', () => {
     const agent = makeAgent()
     const { client, calls } = recordingClient(options => (options.boot === true ? 'directive [#3] · always run pnpm test' : ''))
     const { logger } = loggerSpy()
-    const injector = new HostInjector({ logger, config: config(), client })
+    const injector = new HostInjector({ logger, config: config(), client, procNonce: 'pn', bindToken: () => 'bt' })
     injector.bind(agent, { host: '127.0.0.1', port: 4242, hasCode: false })
     injector.prefetchBoot(agent)
 
@@ -208,7 +208,8 @@ describe('G2 boot recall', () => {
       options: {
         boot: true,
         hook_event: 'SessionStart',
-        session_id: 'agent-1',
+        // Generational session key: first generation of this process nonce.
+        session_id: 'agent-1:pn:bt:g1',
         events: ['session-start'],
       },
     })
@@ -259,7 +260,7 @@ describe('G3 prompt-submit recall', () => {
     const agent = makeAgent()
     const { client, calls } = recordingClient(options => (options.hook_event === 'UserPromptSubmit' ? '[#12] gotcha: use pnpm' : ''))
     const { logger } = loggerSpy()
-    const injector = new HostInjector({ logger, config: config(), client })
+    const injector = new HostInjector({ logger, config: config(), client, procNonce: 'pn', bindToken: () => 'bt' })
     injector.bind(agent, { host: '127.0.0.1', port: 4242, hasCode: false })
     injector.prefetchBoot(agent)
 
@@ -271,7 +272,8 @@ describe('G3 prompt-submit recall', () => {
       limit: 3,
       detail: 'index',
       events: ['prompt-submit'],
-      session_id: 'agent-1',
+      // Same generation key as the boot recall of this session.
+      session_id: 'agent-1:pn:bt:g1',
     })
     expect(first.kind).toBe('enter')
     if (first.kind === 'enter') expect(injectedText(first.messages.at(-1))).toContain('[#12] gotcha: use pnpm')
@@ -390,19 +392,26 @@ describe('G5/G6 compaction lifecycle', () => {
       config: config(),
       client,
       post: async (_host, _port, path, body) => { posted.push({ path, body }) },
+      procNonce: 'pn',
+      bindToken: () => 'bt',
     })
     injector.bind(agent, { host: '127.0.0.1', port: 4242, hasCode: false })
 
     injector.onSessionEvent(agent.session, { type: 'compaction/start' })
     expect(posted.map(entry => entry.path)).toEqual(['/v1/snapshot', '/v1/trigger/reset'])
     expect(String(posted[0]?.body.label)).toMatch(/^pre-compact-auto-/)
-    expect(posted[1]?.body.session_id).toBe('agent-1')
+    // Snapshot + reset target the OLD generation (the ledger the daemon
+    // currently knows); the generation bump happens before they are posted.
+    expect(posted[0]?.body.session_id).toBe('agent-1:pn:bt:g1')
+    expect(posted[1]?.body.session_id).toBe('agent-1:pn:bt:g1')
 
     injector.onSessionEvent(agent.session, { type: 'compaction/end' })
     injector.prefetchBoot(agent)
+    // The post-compaction boot re-arms on the NEW generation key.
     expect(calls[0]?.options).toMatchObject({
       boot: true,
       events: ['session-start', 'post-compaction'],
+      session_id: 'agent-1:pn:bt:g2',
     })
   })
 })
@@ -556,6 +565,8 @@ describe('F1 session-source reset (resume/clear)', () => {
       config: config(),
       client,
       post: async (_host, _port, path, body) => { posted.push({ path, body }); await post() },
+      procNonce: 'pn',
+      bindToken: () => 'bt',
     })
     injector.bind(agent, { host: '127.0.0.1', port: 4242, hasCode: false })
     return { injector, agent, calls, posted, warnings }
@@ -571,9 +582,11 @@ describe('F1 session-source reset (resume/clear)', () => {
       expect(posted).toHaveLength(0)
 
       // The host restarted (or the conversation was cleared) and the same
-      // session id came back under a new agent with this source.
+      // agent came back with this source: the generation bumps so the
+      // re-armed boot runs on a session key the daemon has never seen,
+      // while the reset clears the OLD generation's trigger ledger.
       injector.markSource(agent, source)
-      expect(posted).toEqual([{ path: '/v1/trigger/reset', body: { session_id: 'agent-1' } }])
+      expect(posted).toEqual([{ path: '/v1/trigger/reset', body: { session_id: 'agent-1:pn:bt:g1' } }])
 
       // The boot pack must be re-fetched and re-delivered even though note
       // #3 was delivered before: the local ledger was cleared.
@@ -582,6 +595,7 @@ describe('F1 session-source reset (resume/clear)', () => {
       const bootCall = calls.find(call => call.options.boot === true)
       expect(bootCall).toBeDefined()
       expect(bootCall?.options.events).toEqual(['session-start', 'post-compaction'])
+      expect(bootCall?.options.session_id).toBe('agent-1:pn:bt:g2')
       if (second.kind !== 'enter') throw new Error('expected enter decision')
       const injected = second.messages.filter(message => message.source.kind === 'vectr')
       expect(injected.some(message => injectedText(message).includes('[#3]'))).toBe(true)
