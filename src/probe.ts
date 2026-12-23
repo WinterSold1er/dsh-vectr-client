@@ -61,6 +61,59 @@ function isEffectiveWorkspacePath(workspace?: string | null, host?: string): boo
   return true
 }
 
+/** Degradation verdict for a LIVE daemon whose `/v1/status` payload is suspect. */
+export interface DegradationVerdict {
+  /** `true` when the daemon answers but its reported state is anomalous. */
+  degraded: boolean
+  /** Human-readable anomaly; absent when not degraded. */
+  degradedReason?: string
+}
+
+/**
+ * Classify a live daemon's `/v1/status` payload as healthy or degraded.
+ *
+ * This is deliberately NOT a liveness check: the daemon already answered, so
+ * `live` stays `true` and `error`/`reason` stay unset. Degradation means
+ * "answers, but do not trust it as healthy":
+ *
+ *  - `fully_ready === false` while `reindex_in_progress === false` explicitly:
+ *    the daemon claims it is not ready yet nothing is indexing — a stalled
+ *    initial index. A normal first index (`fully_ready === false` WITH
+ *    `reindex_in_progress === true`) and a daemon that omits the flag are
+ *    both NOT degraded.
+ *  - `indexed_files > 0` with `total_chunks === 0`: files were indexed but
+ *    produced no chunks (an empty repo, `0/0` with `fully_ready`, is fine).
+ *  - Negative counters (`indexed_files` / `total_chunks` / `notes_count`)
+ *    or a non-empty unparseable `last_indexed`, or an empty `embed_model`:
+ *    corrupt payload.
+ *  - `processing_ms` (escape-hatch field) above 10_000: the status call
+ *    itself is pathological even though it returned.
+ */
+export function evaluateDegradation(status: VectrStatus): DegradationVerdict {
+  const bad = (reason: string): DegradationVerdict => ({ degraded: true, degradedReason: reason })
+  for (const field of ['indexed_files', 'total_chunks', 'notes_count'] as const) {
+    const value = status[field]
+    if (typeof value === 'number' && value < 0) return bad(`negative ${field} (${value}) in /v1/status`)
+  }
+  if (typeof status.indexed_files === 'number' && status.indexed_files > 0 && status.total_chunks === 0) {
+    return bad(`indexed_files=${status.indexed_files} but total_chunks=0 in /v1/status`)
+  }
+  if (status.fully_ready === false && status.reindex_in_progress === false) {
+    return bad('not fully_ready and reindex_in_progress=false (stalled initial index)')
+  }
+  if (typeof status.last_indexed === 'string' && status.last_indexed.trim() !== '' && Number.isNaN(Date.parse(status.last_indexed))) {
+    return bad(`unparseable last_indexed '${status.last_indexed}' in /v1/status`)
+  }
+  if (typeof status.embed_model === 'string' && status.embed_model === '') {
+    return bad('empty embed_model in /v1/status')
+  }
+  const processingMs = status['processing_ms']
+  if (typeof processingMs === 'number' && processingMs > 10_000) {
+    return bad(`status processing_ms=${processingMs} exceeds 10000ms`)
+  }
+  return { degraded: false }
+}
+
 /** Result of the combined liveness diagnosis. */
 export interface AliveDiagnosis {
   /** `true` only when the process layer AND the HTTP layer both pass. */

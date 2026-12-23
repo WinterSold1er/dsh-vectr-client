@@ -26,8 +26,11 @@ import {
   startWorkspaceDaemon,
   downgradeWorkspace,
   summarizeWorkspaces,
+  startWorkspacePolling,
+  WORKSPACE_POLL_INTERVAL_MS,
 } from '../src/client/index'
 import type { DowngradeButtonViewProps, StartDaemonButtonViewProps } from '../src/client/index'
+import { DaemonLauncherView } from '../src/client/DaemonLauncher'
 
 /** A live row from `GET /api/vectr/workspaces`. */
 const LIVE_VIEW = {
@@ -126,6 +129,7 @@ function failureOf(result: Awaited<ReturnType<typeof startWorkspaceDaemon>>): st
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 
 describe('not-started workspace card', () => {
@@ -399,5 +403,179 @@ describe('the `unregistered` badge', () => {
 
     expect(registered).not.toContain('unregistered')
     expect(absent).not.toContain('unregistered')
+  })
+})
+
+/** A live daemon the host reports as degraded: live, but not trustworthy. */
+const DEGRADED_VIEW = {
+  ...LIVE_VIEW,
+  degraded: true,
+  degradedReason: 'daemon degraded: index not fully_ready (processing_ms 1234)',
+  status: { indexed_files: 120, total_chunks: 480, fully_ready: false, notes_count: 7, processing_ms: 1234 },
+}
+
+/** An offline row carrying both a reason enum and a longer error text. */
+const OFFLINE_VIEW = {
+  workspace: '/home/dev/offline-one',
+  live: false,
+  reason: 'PORT_CLOSED',
+  error: 'daemon not alive: PORT_CLOSED',
+}
+
+describe('degraded (live) workspace card', () => {
+  it('renders degradedReason as a vectr-card-diagnostic instead of showing a clean live row', () => {
+    const html = renderToHtml(<WorkspaceCard {...cardProps(DEGRADED_VIEW)} />)
+
+    expect(html).toContain('vectr-card-diagnostic')
+    expect(html).toContain('daemon degraded: index not fully_ready (processing_ms 1234)')
+  })
+
+  it('shows a distinct degraded pill when degraded is true', () => {
+    const html = renderToHtml(<WorkspaceCard {...cardProps(DEGRADED_VIEW)} />)
+
+    expect(html).toMatch(/<span class="vectr-pill vectr-pill-error"[^>]*>.*degraded/s)
+    expect(html).toContain('>degraded<')
+  })
+
+  it('shows no degraded pill for a healthy live row', () => {
+    const html = renderToHtml(<WorkspaceCard {...cardProps(LIVE_VIEW)} />)
+
+    expect(html).not.toContain('>degraded<')
+    expect(html).not.toContain('vectr-card-diagnostic')
+  })
+
+  it('keeps the unregistered badge alongside the degraded pill', () => {
+    const html = renderToHtml(<WorkspaceCard {...cardProps({ ...DEGRADED_VIEW, registered: false })} />)
+
+    expect(html).toContain('>degraded<')
+    expect(html).toContain('unregistered')
+  })
+
+  it('surfaces the daemon processing_ms fact when the status reports it', () => {
+    const html = renderToHtml(<WorkspaceCard {...cardProps(DEGRADED_VIEW)} />)
+
+    expect(html).toContain('1234')
+  })
+
+  it('prefers reason over error over degradedReason for the diagnostic', () => {
+    const html = renderToHtml(<WorkspaceCard {...cardProps({ ...DEGRADED_VIEW, reason: 'STALE', error: 'long error' })} />)
+
+    // The diagnostic paragraph itself must carry `reason`; `degradedReason` may
+    // still appear as the degraded pill's title, and `error` must not win.
+    const diagnostic = html.match(/<p class="vectr-card-diagnostic"[^>]*>.*?<\/p>/)?.[0]
+    expect(diagnostic).toBe('<p class="vectr-card-diagnostic" title="STALE">STALE</p>')
+    expect(html).not.toContain('long error')
+  })
+})
+
+describe('offline workspace card diagnostic', () => {
+  it('still renders the offline reason as a diagnostic', () => {
+    const html = renderToHtml(<WorkspaceCard {...cardProps(OFFLINE_VIEW)} />)
+
+    expect(html).toContain('vectr-card-diagnostic')
+    expect(html).toContain('PORT_CLOSED')
+    expect(html).toContain('vectr-pill vectr-pill-offline')
+  })
+})
+
+describe('DaemonLauncherView error paths', () => {
+  it('renders a transport error in an alert and per-workspace failures verbatim', () => {
+    const html = renderToHtml(
+      <DaemonLauncherView
+        busy={false}
+        data={{ ok: true, started: 1, alreadyRunning: 0, failed: 1, results: [{ workspace: '/home/dev/bad', port: null, status: 'failed', error: 'daemon spawn failed: EACCES' }] }}
+        error="start-all request error: network down"
+        onRun={noop}
+      />,
+    )
+
+    expect(html).toContain('role="alert"')
+    expect(html).toContain('start-all request error: network down')
+    expect(html).toContain('/home/dev/bad: daemon spawn failed: EACCES')
+  })
+})
+
+describe('WorkspaceConsole polling', () => {
+  it('uses a 10s default interval and does not refresh immediately on start', () => {
+    expect(WORKSPACE_POLL_INTERVAL_MS).toBe(10_000)
+    vi.useFakeTimers()
+    const refresh = vi.fn(async () => {})
+    const stop = startWorkspacePolling({ refresh })
+
+    expect(refresh).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(9_999)
+    expect(refresh).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    stop()
+  })
+
+  it('refreshes again on the next tick once the previous refresh settled', async () => {
+    vi.useFakeTimers()
+    const refresh = vi.fn(async () => {})
+    const stop = startWorkspacePolling({ refresh })
+
+    vi.advanceTimersByTime(WORKSPACE_POLL_INTERVAL_MS)
+    await Promise.resolve()
+    vi.advanceTimersByTime(WORKSPACE_POLL_INTERVAL_MS)
+    expect(refresh).toHaveBeenCalledTimes(2)
+    stop()
+  })
+
+  it('does not stack a poll while the previous refresh is still in flight', async () => {
+    vi.useFakeTimers()
+    let resolveRefresh: () => void = () => {}
+    const refresh = vi.fn(() => new Promise<void>((resolve) => { resolveRefresh = resolve }))
+    const stop = startWorkspacePolling({ refresh })
+
+    vi.advanceTimersByTime(WORKSPACE_POLL_INTERVAL_MS)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(WORKSPACE_POLL_INTERVAL_MS)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    resolveRefresh()
+    await Promise.resolve()
+    await Promise.resolve()
+    vi.advanceTimersByTime(WORKSPACE_POLL_INTERVAL_MS)
+    expect(refresh).toHaveBeenCalledTimes(2)
+    stop()
+  })
+
+  it('keeps polling after a rejected refresh instead of wedging the guard', async () => {
+    vi.useFakeTimers()
+    const refresh = vi.fn()
+      .mockRejectedValueOnce(new Error('workspaces endpoint returned 500'))
+      .mockResolvedValue(undefined)
+    const stop = startWorkspacePolling({ refresh })
+
+    vi.advanceTimersByTime(WORKSPACE_POLL_INTERVAL_MS)
+    await Promise.resolve()
+    await Promise.resolve()
+    vi.advanceTimersByTime(WORKSPACE_POLL_INTERVAL_MS)
+    expect(refresh).toHaveBeenCalledTimes(2)
+    stop()
+  })
+
+  it('stops polling after cleanup (unmount), so no refresh fires afterwards', () => {
+    vi.useFakeTimers()
+    const refresh = vi.fn(async () => {})
+    const stop = startWorkspacePolling({ refresh })
+
+    vi.advanceTimersByTime(WORKSPACE_POLL_INTERVAL_MS)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    stop()
+    vi.advanceTimersByTime(WORKSPACE_POLL_INTERVAL_MS * 3)
+    expect(refresh).toHaveBeenCalledTimes(1)
+  })
+
+  it('honours an injected interval', () => {
+    vi.useFakeTimers()
+    const refresh = vi.fn(async () => {})
+    const stop = startWorkspacePolling({ refresh, intervalMs: 1_000 })
+
+    vi.advanceTimersByTime(999)
+    expect(refresh).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    stop()
   })
 })

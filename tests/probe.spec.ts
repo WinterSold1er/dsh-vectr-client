@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   diagnoseDaemon,
+  evaluateDegradation,
   isDaemonAlive,
   type HttpProbe,
   type InstanceEntry,
@@ -152,6 +153,46 @@ describe('isDaemonAlive / diagnoseDaemon (R3 gate)', () => {
     const dUnassigned = await diagnoseDaemon(entry({ workspace: '__unassigned__' }), deps(fakeProbe(statusWithRoot)))
     expect(dUnassigned.alive).toBe(true)
     spy.mockRestore()
+  })
+})
+
+describe('evaluateDegradation (live-but-degraded signal)', () => {
+  it('healthy fully_ready payload is not degraded', () => {
+    expect(evaluateDegradation({ indexed_files: 12, total_chunks: 34, fully_ready: true, reindex_in_progress: false }))
+      .toEqual({ degraded: false })
+  })
+
+  it('normal first indexing (fully_ready=false, reindex in progress) is NOT degraded', () => {
+    expect(evaluateDegradation({ indexed_files: 5, total_chunks: 10, fully_ready: false, reindex_in_progress: true }))
+      .toEqual({ degraded: false })
+  })
+
+  it('fully_ready=false with no reindex in progress is stalled -> degraded', () => {
+    const d = evaluateDegradation({ indexed_files: 5, total_chunks: 10, fully_ready: false, reindex_in_progress: false })
+    expect(d.degraded).toBe(true)
+    expect(d.degradedReason).toMatch(/fully_ready/)
+  })
+
+  it('files indexed but zero chunks is an anomalous index -> degraded', () => {
+    const d = evaluateDegradation({ indexed_files: 10, total_chunks: 0, fully_ready: true })
+    expect(d.degraded).toBe(true)
+    expect(d.degradedReason).toMatch(/total_chunks/)
+  })
+
+  it('negative counters are corrupt payload -> degraded', () => {
+    expect(evaluateDegradation({ indexed_files: -1, total_chunks: 1, fully_ready: true }).degraded).toBe(true)
+    expect(evaluateDegradation({ indexed_files: 1, total_chunks: 1, notes_count: -2, fully_ready: true }).degraded).toBe(true)
+  })
+
+  it('empty workspace with fully_ready=true and zero files is not degraded', () => {
+    expect(evaluateDegradation({ indexed_files: 0, total_chunks: 0, fully_ready: true })).toEqual({ degraded: false })
+  })
+
+  it('unparseable last_indexed and absurd processing_ms are degraded', () => {
+    expect(evaluateDegradation({ fully_ready: true, last_indexed: 'not-a-date' }).degraded).toBe(true)
+    const slow = evaluateDegradation({ fully_ready: true, processing_ms: 20_000 })
+    expect(slow.degraded).toBe(true)
+    expect(slow.degradedReason).toMatch(/processing_ms/)
   })
 })
 

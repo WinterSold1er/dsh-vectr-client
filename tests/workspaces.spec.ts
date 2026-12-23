@@ -38,6 +38,10 @@ interface DaemonSim {
   lastIndexBody: unknown
   /** Count of /v1/index hits. */
   indexHits: number
+  /** When true, the SECOND /v1/status request gets a 500 (intermittent daemon). */
+  failSecondStatus?: boolean
+  /** Count of /v1/status hits. */
+  statusHits: number
 }
 
 function startDaemon(opts: Partial<DaemonSim> = {}): Promise<DaemonSim> {
@@ -58,11 +62,19 @@ function startDaemon(opts: Partial<DaemonSim> = {}): Promise<DaemonSim> {
     indexResponse: opts.indexResponse ?? 'ok',
     lastIndexBody: undefined,
     indexHits: 0,
+    failSecondStatus: opts.failSecondStatus,
+    statusHits: 0,
   }
   return new Promise((resolve) => {
     sim.server = createServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://x')
       if (url.pathname === '/v1/status') {
+        sim.statusHits += 1
+        if (sim.failSecondStatus && sim.statusHits === 2) {
+          res.statusCode = 500
+          res.end('intermittent')
+          return
+        }
         if (sim.statusDelayMs > 0) {
           setTimeout(() => res.end(JSON.stringify(sim.status)), sim.statusDelayMs)
           return
@@ -186,6 +198,50 @@ describe('scanWorkspaces', () => {
     // R3: no pid → TCP listens, but the HTTP /v1/status probe aborts at 50ms → not alive.
     expect(views[0]!.live).toBe(false)
     expect(views[0]!.status).toBeUndefined()
+    await new Promise<void>((r) => a.server.close(() => r()))
+  })
+
+  it('marks a live row degraded when the second status fetch fails intermittently', async () => {
+    const a = await startDaemon({ failSecondStatus: true })
+    await writeRegistry({ dd: { workspace: '/ws/d', port: a.port, pid: process.pid, mode: 'full', host: '127.0.0.1' } })
+    const views = await scanWorkspaces(ctx, registryPath)
+    expect(views[0]!.live).toBe(true)
+    expect(views[0]!.degraded).toBe(true)
+    expect(views[0]!.degradedReason).toMatch(/second status probe|intermittent/i)
+    expect(views[0]!.status).toBeUndefined()
+    expect(views[0]!.error).toBeUndefined()
+    expect(views[0]!.reason).toBeUndefined()
+    await new Promise<void>((r) => a.server.close(() => r()))
+  })
+
+  it('marks a live row degraded on an anomalous index metric, keeping status', async () => {
+    const a = await startDaemon({ status: { indexed_files: 10, total_chunks: 0, fully_ready: true } })
+    await writeRegistry({ ee: { workspace: '/ws/e', port: a.port, pid: process.pid, mode: 'full', host: '127.0.0.1' } })
+    const views = await scanWorkspaces(ctx, registryPath)
+    expect(views[0]!.live).toBe(true)
+    expect(views[0]!.degraded).toBe(true)
+    expect(views[0]!.degradedReason).toMatch(/total_chunks/)
+    expect(views[0]!.status?.indexed_files).toBe(10)
+    await new Promise<void>((r) => a.server.close(() => r()))
+  })
+
+  it('does not mark normal first indexing degraded', async () => {
+    const a = await startDaemon({ status: { indexed_files: 5, total_chunks: 10, fully_ready: false, reindex_in_progress: true } })
+    await writeRegistry({ ff: { workspace: '/ws/f', port: a.port, pid: process.pid, mode: 'full', host: '127.0.0.1' } })
+    const views = await scanWorkspaces(ctx, registryPath)
+    expect(views[0]!.live).toBe(true)
+    expect(views[0]!.degraded).toBeUndefined()
+    expect(views[0]!.degradedReason).toBeUndefined()
+    await new Promise<void>((r) => a.server.close(() => r()))
+  })
+
+  it('timeout row keeps reason/error and is not degraded', async () => {
+    const a = await startDaemon({ statusDelayMs: 500 })
+    await writeRegistry({ gg: { workspace: '/ws/g', port: a.port, pid: process.pid, mode: 'full', host: '127.0.0.1' } })
+    const views = await scanWorkspaces(ctx, registryPath, { statusTimeoutMs: 50 })
+    expect(views[0]!.live).toBe(false)
+    expect(views[0]!.reason).toBe('HTTP_PROBE_UNREACHABLE')
+    expect(views[0]!.degraded).toBeUndefined()
     await new Promise<void>((r) => a.server.close(() => r()))
   })
 

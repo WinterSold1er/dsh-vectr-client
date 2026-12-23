@@ -88,6 +88,17 @@ export interface WorkspaceView {
     error?: string;
     /** Parsed `/v1/status` payload; present only when `live` and the call succeeded. */
     status?: VectrStatus;
+    /**
+     * Live-but-suspect signal: `true` when the daemon passed liveness but its
+     * status payload is anomalous (see {@link evaluateDegradation}) or the
+     * second `/v1/status` fetch in this scan failed after the first probe
+     * passed. Absent/`false` on healthy rows; never set on non-live rows —
+     * non-live rows carry `error`/`reason` instead. Consumers render this as a
+     * degraded pill with {@link degradedReason}, not as offline.
+     */
+    degraded?: boolean;
+    /** Why a live row is degraded; present only when `degraded` is `true`. */
+    degradedReason?: string;
 }
 /** Outcome of a {@link triggerIndex} call. */
 export interface TriggerResult {

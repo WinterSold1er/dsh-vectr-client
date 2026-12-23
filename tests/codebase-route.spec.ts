@@ -10,6 +10,7 @@
  *   `POST /:slug/test` → 200 (was 404), `DELETE /:slug` → 200, and a slug-less
  *   request → 400.
  */
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -153,5 +154,100 @@ describe('codebases routes with empty meta (404 branch)', () => {
     const res = await call('DELETE', '/api/vectr/codebases/ghost')
     expect(res.code).toBe(404)
     expect(JSON.parse(res.body)).toMatchObject({ ok: false, error: 'no such codebase' })
+  })
+})
+
+describe('codebases /:slug/start post-start probe (production wiring)', () => {
+  // Break being caught: registerCodebaseRoutes built its deps without
+  // `postStartProbe`, so a spawn that reported a port (but whose daemon
+  // never answered) was persisted as `status: 'up'` and the route returned
+  // 200. The production wiring must gate `up` on the real daemon probe.
+  // A fake `vectr` on PATH makes the spawn succeed deterministically; the
+  // reported port is closed, so the real `daemonAliveProbe` (TCP + HTTP
+  // /v1/status) fails — no spawn/probe fakes are substituted.
+  const originalPath = process.env.PATH
+  afterEach(() => {
+    process.env.PATH = originalPath
+  })
+
+  function installFakeVectr(scriptBody: string): void {
+    const bin = join(tmp, 'bin')
+    mkdirSync(bin, { recursive: true })
+    const exe = join(bin, 'vectr')
+    writeFileSync(exe, `#!/bin/sh\n${scriptBody}\n`)
+    chmodSync(exe, 0o755)
+    process.env.PATH = `${bin}:${originalPath ?? ''}`
+  }
+
+  async function callStart(cliTimeoutMs = 5_000): Promise<{ code: number; body: string }> {
+    const registrations: Registration[] = []
+    const fakeWebServer = {
+      register: (r: Registration) => {
+        registrations.push(r)
+        return () => {}
+      },
+    }
+    const ctx = {
+      get: (s: string) => (s === 'webServer' ? fakeWebServer : undefined),
+      effect: (fn: () => unknown) => fn(),
+      logger: { warn() {}, info() {}, error() {} },
+    } as unknown as Context
+    registerCodebaseRoutes(ctx, codebasesPath, secretsPath, instancesPath, {
+      modesPath,
+      daemonHttpTimeoutMs: 300,
+      daemonTcpTimeoutMs: 100,
+      cliTimeoutMs,
+    })
+    const prefix = registrations.find(r => r.kind === 'prefix')!
+    let code = -1
+    let body = ''
+    const res = {
+      writeHead(c: number) { code = c },
+      end(payload: string) { body = payload },
+    }
+    await prefix.handler!({ method: 'POST', url: 'http://localhost/api/vectr/codebases/demo/start' }, res)
+    return { code, body }
+  }
+
+  it('returns 500 and does not write status up when the post-start probe fails', async () => {
+    const ws = join(tmp, 'demo')
+    mkdirSync(ws)
+    await writeFile(codebasesPath, JSON.stringify([
+      { id: 'demo', slug: 'demo', type: 'local', path: ws, workspace: ws, serverName: 'vectr_demo', status: 'down' },
+    ]))
+    installFakeVectr(`printf '%s' '{"status":"ready","port":1}'`)
+
+    const res = await callStart()
+
+    expect(res.code).toBe(500)
+    expect(JSON.parse(res.body)).toMatchObject({ ok: false })
+    expect(JSON.parse(res.body).error).toContain('post-start probe failed')
+    const [written] = JSON.parse(readFileSync(codebasesPath, 'utf8')) as Array<{ status: string }>
+    expect(written?.status).toBe('down')
+  })
+
+  it('bounds a hung vectr start by the configured cliTimeoutMs and does not write up', async () => {
+    // The route must forward cliTimeoutMs as the spawn timeout: a `vectr`
+    // that never exits is killed after 150ms (not after the 30s default),
+    // surfaced as a 500, and nothing is persisted. `sleep` dies on the
+    // SIGTERM escalation.
+    const ws = join(tmp, 'demo')
+    mkdirSync(ws)
+    await writeFile(codebasesPath, JSON.stringify([
+      { id: 'demo', slug: 'demo', type: 'local', path: ws, workspace: ws, serverName: 'vectr_demo', status: 'down' },
+    ]))
+    installFakeVectr('exec sleep 30')
+    const started = Date.now()
+    const res = await callStart(150)
+    const elapsed = Date.now() - started
+
+    expect(res.code).toBe(500)
+    // A signaled exit is reported as `killed` before the stderr annotation
+    // (see startLocalDaemonCore); the proof the 150ms config reached the
+    // spawn is the elapsed bound — the 30s default would not return here.
+    expect(JSON.parse(res.body).error).toContain('was killed (SIGTERM)')
+    expect(elapsed).toBeLessThan(5_000)
+    const [written] = JSON.parse(readFileSync(codebasesPath, 'utf8')) as Array<{ status: string }>
+    expect(written?.status).toBe('down')
   })
 })

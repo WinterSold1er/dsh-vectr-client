@@ -37,7 +37,7 @@ export { readInstancesFile, resolveInstance, resolveInstanceExact, DEFAULT_INSTA
 export type { InstanceEntry, InstancesFile } from './registry';
 export { DEFAULT_MODES_FILE, readModes, writeMode, lookupMode, harvestFromInstances, modeStartFlags, resolveStartMode, isPersistedMode, toPersistedMode } from './modes';
 export type { PersistedMode, ModeHarvestConflict, ModeHarvestResult } from './modes';
-export { ensureTunnelUp, healLocalCodebase, probeTunnel, startLocalDaemon, startRemoteDaemon, startCodebaseDaemon, DEFAULT_TUNNEL_PROBE_MS, withLocalDaemonLock, _resetLocalDaemonLockForTests } from './codebases';
+export { ensureTunnelUp, healLocalCodebase, probeTunnel, startLocalDaemon, startUnregisteredLocalDaemon, startRemoteDaemon, startCodebaseDaemon, DEFAULT_TUNNEL_PROBE_MS, withLocalDaemonLock, _resetLocalDaemonLockForTests } from './codebases';
 export type { TunnelHealth, EnsureTunnelResult, TestCodebaseOpts, DaemonAliveProbe, LocalDaemonStartOutcome, RemoteDaemonStartOutcome, LocalHealResult, RecordedPortLookup } from './codebases';
 /**
  * Local structural view of the host `webServer` service this plugin registers
@@ -183,7 +183,7 @@ export declare function startupHealEligible(entry: Pick<CodebaseEntry, 'status'>
  * @param config - resolved plugin configuration (probe budgets).
  * @returns the injected {@link DaemonAliveProbe}.
  */
-export declare function daemonAliveProbe(ctx: Context, config: Required<Config>): DaemonAliveProbe;
+export declare function daemonAliveProbe(ctx: Context, config: Pick<Required<Config>, 'daemonHttpTimeoutMs' | 'daemonTcpTimeoutMs'>): DaemonAliveProbe;
 export declare const Config: z<Config>;
 /**
  * System-prompt section contributed to each agent when its vectr daemon is
@@ -366,12 +366,27 @@ export declare function workspaceDaemonPorts(instances: InstancesFile, workspace
  */
 export declare function localRegistryTruth(instances: InstancesFile | undefined, entry: Pick<CodebaseEntry, 'workspace' | 'path' | 'localPort'>): LocalRegistryTruth;
 /**
- * Run the startup heal across all eligible codebases in the metadata registry.
- * Local codebases are processed strictly sequentially (`for ... of` with `await`),
- * so that projects don't all storm the local port allocator concurrently at boot.
+ * Run the startup heal across the UNION of:
+ *  1. eligible `vectr-codebases.json` entries (registered codebases),
+ *  2. local entries in `instances.json` with no registered codebase
+ *     (a daemon DSH already knows about, e.g. bilibili-tv, started by hand
+ *     or by a previous sweep but never registered),
+ *  3. DSH-discovered local workspaces with neither of the above.
+ *
+ * Local work is processed strictly sequentially (`for ... of` with `await`),
+ * so projects don't all storm the local port allocator concurrently at boot.
  * Remote codebase tunnels continue to be kicked off in the background.
+ *
+ * Unregistered candidates (2)/(3) are started through
+ * {@link startUnregisteredLocalDaemon}, which never writes
+ * `vectr-codebases.json`: persisting a synthetic entry would silently
+ * register a workspace the user never registered. The daemon records itself
+ * in `instances.json` on start, so the next scan sees it. Cooldown, the
+ * serial `withLocalDaemonLock`, and remote-tunnel handling are unchanged.
  */
-export declare function startupHeal(deps: CodebaseDeps, codebasesPath: string, instancesPath: string, ctx: Context, config: Required<Config>): Promise<void>;
+export declare function startupHeal(deps: CodebaseDeps, codebasesPath: string, instancesPath: string, ctx: Context, config: Required<Config>, opts?: {
+    discover?: () => DiscoveredWorkspace[];
+}): Promise<void>;
 /**
  * Turn a mode harvest into log output (boot path: {@link apply}). Split out of
  * the boot sequence so the diagnostics — the part an operator actually needs
@@ -562,12 +577,20 @@ discover?: () => DiscoveredWorkspace[]): void;
  *   the pre-L2 behaviour, which is what the existing specs assert.
  * @returns the assembled {@link CodebaseDeps}-compatible runners + store.
  */
-export declare function buildCodebaseDeps(ctx: Context, secretsPath: string, modesPath?: string): {
+export declare function buildCodebaseDeps(ctx: Context, secretsPath: string, modesPath?: string, options?: {
+    /** Per-spawn timeout (default `DEFAULT_CLI_TIMEOUT_MS`); on expiry SIGTERM, then SIGKILL after `spawnKillGraceMs`. */
+    spawnTimeoutMs?: number;
+    /** Grace between SIGTERM and SIGKILL on timeout/kill (default 2000ms). */
+    spawnKillGraceMs?: number;
+    /** Post-start probe wired into `CodebaseDeps.postStartProbe`. */
+    postStartProbe?: DaemonAliveProbe;
+}): {
     spawnRunner: SpawnRunner;
     sshRunner: SshRunner;
     credStore: CredentialStore;
     warn: (message: string) => void;
     modeLookup?: (dir: string) => PersistedMode | undefined;
+    postStartProbe?: DaemonAliveProbe;
 };
 /**
  * Extract the codebase slug from a request pathname. Strips the codebase route
@@ -600,6 +623,9 @@ export declare function slugFromPathname(pathname: string): string;
  */
 export declare function registerCodebaseRoutes(ctx: Context, codebasesPath: string, secretsPath: string, instancesPath?: string, config?: {
     daemonHttpTimeoutMs?: number;
+    daemonTcpTimeoutMs?: number;
     modesPath?: string;
+    /** Per-spawn timeout for `vectr start` (default `DEFAULT_CLI_TIMEOUT_MS`). */
+    cliTimeoutMs?: number;
 }): void;
 //# sourceMappingURL=index.d.ts.map

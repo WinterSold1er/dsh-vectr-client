@@ -65,6 +65,7 @@ import {
   patchCodebase,
   CodebaseError,
   startCodebaseDaemon,
+  startUnregisteredLocalDaemon,
   testCodebase,
   UNASSIGNED_WORKSPACE,
   type CodebaseDeps,
@@ -128,7 +129,7 @@ export type { PersistedMode, ModeHarvestConflict, ModeHarvestResult } from './mo
 // Re-export the tunnel self-heal surface (问题1B) and the local-daemon startup
 // heal so callers/tests resolve them from the plugin root, and so the built
 // artifact provably contains them.
-export { ensureTunnelUp, healLocalCodebase, probeTunnel, startLocalDaemon, startRemoteDaemon, startCodebaseDaemon, DEFAULT_TUNNEL_PROBE_MS, withLocalDaemonLock, _resetLocalDaemonLockForTests } from './codebases'
+export { ensureTunnelUp, healLocalCodebase, probeTunnel, startLocalDaemon, startUnregisteredLocalDaemon, startRemoteDaemon, startCodebaseDaemon, DEFAULT_TUNNEL_PROBE_MS, withLocalDaemonLock, _resetLocalDaemonLockForTests } from './codebases'
 export type { TunnelHealth, EnsureTunnelResult, TestCodebaseOpts, DaemonAliveProbe, LocalDaemonStartOutcome, RemoteDaemonStartOutcome, LocalHealResult, RecordedPortLookup } from './codebases'
 
 /** Return a shallow copy with the credential ref omitted (no secret leaks). */
@@ -309,7 +310,10 @@ export function startupHealEligible(
  * @param config - resolved plugin configuration (probe budgets).
  * @returns the injected {@link DaemonAliveProbe}.
  */
-export function daemonAliveProbe(ctx: Context, config: Required<Config>): DaemonAliveProbe {
+export function daemonAliveProbe(
+  ctx: Context,
+  config: Pick<Required<Config>, 'daemonHttpTimeoutMs' | 'daemonTcpTimeoutMs'>,
+): DaemonAliveProbe {
   return async ({ host, port, workspace }) => {
     try {
       const { alive } = await diagnoseDaemon(
@@ -1013,10 +1017,23 @@ export function localRegistryTruth(
 }
 
 /**
- * Run the startup heal across all eligible codebases in the metadata registry.
- * Local codebases are processed strictly sequentially (`for ... of` with `await`),
- * so that projects don't all storm the local port allocator concurrently at boot.
+ * Run the startup heal across the UNION of:
+ *  1. eligible `vectr-codebases.json` entries (registered codebases),
+ *  2. local entries in `instances.json` with no registered codebase
+ *     (a daemon DSH already knows about, e.g. bilibili-tv, started by hand
+ *     or by a previous sweep but never registered),
+ *  3. DSH-discovered local workspaces with neither of the above.
+ *
+ * Local work is processed strictly sequentially (`for ... of` with `await`),
+ * so projects don't all storm the local port allocator concurrently at boot.
  * Remote codebase tunnels continue to be kicked off in the background.
+ *
+ * Unregistered candidates (2)/(3) are started through
+ * {@link startUnregisteredLocalDaemon}, which never writes
+ * `vectr-codebases.json`: persisting a synthetic entry would silently
+ * register a workspace the user never registered. The daemon records itself
+ * in `instances.json` on start, so the next scan sees it. Cooldown, the
+ * serial `withLocalDaemonLock`, and remote-tunnel handling are unchanged.
  */
 export async function startupHeal(
   deps: CodebaseDeps,
@@ -1024,6 +1041,7 @@ export async function startupHeal(
   instancesPath: string,
   ctx: Context,
   config: Required<Config>,
+  opts: { discover?: () => DiscoveredWorkspace[] } = {},
 ): Promise<void> {
   const now = Date.now()
   // Exact-match registry view, read once. It must be `resolveInstanceExact`,
@@ -1040,7 +1058,24 @@ export async function startupHeal(
     ctx.logger.warn(`vectr-client: cannot read daemon registry at ${instancesPath} (${String(error)}); local codebase ports will not be reconciled`)
   }
   const probe = daemonAliveProbe(ctx, config)
-  for (const entry of loadCodebases(codebasesPath)) {
+  // A corrupt/unreadable metadata file must not abort the whole heal: the
+  // instances and discovery phases below are independent sources, so degrade
+  // the registered phase to "no registered entries" (warn naming the file)
+  // and keep healing. `covered` stays empty, which is the correct union
+  // behaviour when no registered entry was actually read.
+  let registeredEntries: CodebaseEntry[] = []
+  try {
+    registeredEntries = loadCodebases(codebasesPath)
+  } catch (error) {
+    ctx.logger.warn(`vectr-client: cannot load codebases at ${codebasesPath} (${String(error)}); registered-codebase heal skipped, instances/discovery heal continues`)
+  }
+  // Normalized daemon directories already handled by a registered entry.
+  const covered = new Set<string>()
+  for (const entry of registeredEntries) {
+    const dir = daemonDirectoryOf(entry)
+    if (typeof dir === 'string' && dir !== '') covered.add(normalizeWorkspacePath(dir))
+  }
+  for (const entry of registeredEntries) {
     if (!startupHealEligible(entry)) continue
     // Cooldown: skip if we already attempted this slug too recently. The
     // timestamp is kept in-process; it does not survive a restart, which is
@@ -1086,6 +1121,73 @@ export async function startupHeal(
       } catch (err) {
         ctx.logger.warn(`vectr-client: could not restart local vectr daemon for ${entry.slug}: ${String(err)}`)
       }
+    }
+  }
+
+  // (2) instances.json-only local daemons: known to DSH's daemon registry
+  // but absent from vectr-codebases.json. Previously invisible to this
+  // heal, so a dead bilibili-tv record stayed dead until a manual start.
+  // A live record is left alone (probe first, like registered codebases);
+  // a dead one is started without registering it.
+  const seenInstancePorts = new Set<number>()
+  for (const inst of Object.values(startupInstances ?? {})) {
+    if (typeof inst?.workspace !== 'string' || inst.workspace === '' || typeof inst?.port !== 'number') continue
+    const host = inst.host ?? DEFAULT_HOST
+    if (host !== DEFAULT_HOST && host !== 'localhost' && host !== '::1') continue
+    const key = normalizeWorkspacePath(inst.workspace)
+    if (covered.has(key) || seenInstancePorts.has(inst.port)) continue
+    seenInstancePorts.add(inst.port)
+    const cooldownKey = `instance:${key}`
+    const lastAttempt = startupHealCooldown.get(cooldownKey)
+    if (lastAttempt !== undefined && now - lastAttempt < STARTUP_HEAL_COOLDOWN_MS) continue
+    startupHealCooldown.set(cooldownKey, now)
+    covered.add(key)
+    try {
+      if (await probe({ host, port: inst.port, workspace: inst.workspace })) continue
+      await startUnregisteredLocalDaemon(deps, inst.workspace)
+      ctx.logger.info(`vectr-client: restarted unregistered local vectr daemon for ${inst.workspace}`)
+    } catch (err) {
+      ctx.logger.warn(`vectr-client: could not restart unregistered local vectr daemon for ${inst.workspace}: ${String(err)}`)
+    }
+  }
+
+  // (3) DSH-discovered workspaces with no registry record at all. Start
+  // them only if the directory still exists; a stale discovery row is
+  // warned about, never spawned into. Discovery failure degrades to
+  // "no extra candidates", never aborts the heal that already ran.
+  let discovered: DiscoveredWorkspace[] = []
+  if (opts.discover) {
+    try {
+      discovered = opts.discover()
+    } catch (error) {
+      ctx.logger.warn(`vectr-client: workspace discovery failed during startup heal: ${String(error)}`)
+    }
+  }
+  for (const root of discovered) {
+    if (typeof root?.workspace !== 'string' || root.workspace === '') continue
+    const key = normalizeWorkspacePath(root.workspace)
+    if (covered.has(key)) continue
+    covered.add(key)
+    const cooldownKey = `discovered:${key}`
+    const lastAttempt = startupHealCooldown.get(cooldownKey)
+    if (lastAttempt !== undefined && now - lastAttempt < STARTUP_HEAL_COOLDOWN_MS) continue
+    startupHealCooldown.set(cooldownKey, now)
+    try {
+      let stat
+      try {
+        stat = statSync(root.workspace, { throwIfNoEntry: false })
+      } catch (error) {
+        ctx.logger.warn(`vectr-client: startup heal: no such workspace directory: ${root.workspace} (${String(error)})`)
+        continue
+      }
+      if (stat === undefined || !stat.isDirectory()) {
+        ctx.logger.warn(`vectr-client: startup heal: no such workspace directory: ${root.workspace}`)
+        continue
+      }
+      await startUnregisteredLocalDaemon(deps, root.workspace)
+      ctx.logger.info(`vectr-client: started unregistered local vectr daemon for discovered workspace ${root.workspace}`)
+    } catch (err) {
+      ctx.logger.warn(`vectr-client: could not restart unregistered local vectr daemon for ${root.workspace}: ${String(err)}`)
     }
   }
 }
@@ -1238,8 +1340,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     ctx.logger.warn(`vectr-client: mode store harvest skipped: ${String(err)}`)
   }
   try {
-    const deps = buildCodebaseDeps(ctx, resolved.secretsPath, resolved.modesPath)
-    void startupHeal(deps, codebasesPath, instancesPath, ctx, resolved).catch((err) => {
+    const deps = buildCodebaseDeps(ctx, resolved.secretsPath, resolved.modesPath, {
+      spawnTimeoutMs: resolved.cliTimeoutMs,
+      postStartProbe: daemonAliveProbe(ctx, resolved),
+    })
+    void startupHeal(deps, codebasesPath, instancesPath, ctx, resolved, { discover: defaultWorkspaceDiscovery(ctx) }).catch((err) => {
       ctx.logger.warn(`vectr-client: startup heal failed: ${String(err)}`)
     })
   } catch (err) {
@@ -1837,6 +1942,15 @@ export async function startAllDaemons(deps: StartAllDeps, body: unknown): Promis
   const started = results.filter(r => r.status === 'started').length
   const alreadyRunning = results.filter(r => r.status === 'already-running').length
   const failed = results.filter(r => r.status === 'failed').length
+  // Per-workspace failures must not be observable only as a count: a caller
+  // that logs the aggregate (the boot sweep) would otherwise lose the
+  // workspace and the real error. The `results` array already carries them
+  // for API callers; this mirrors each failure to the warn sink too.
+  for (const result of results) {
+    if (result.status === 'failed') {
+      deps.warn?.(`vectr-client: startAllDaemons failed for ${result.workspace}: ${result.error ?? 'unknown error'}`)
+    }
+  }
   return { ok: failed === 0, started, alreadyRunning, failed, results }
 }
 
@@ -2162,29 +2276,70 @@ export function buildCodebaseDeps(
   ctx: Context,
   secretsPath: string,
   modesPath?: string,
+  options?: {
+    /** Per-spawn timeout (default `DEFAULT_CLI_TIMEOUT_MS`); on expiry SIGTERM, then SIGKILL after `spawnKillGraceMs`. */
+    spawnTimeoutMs?: number
+    /** Grace between SIGTERM and SIGKILL on timeout/kill (default 2000ms). */
+    spawnKillGraceMs?: number
+    /** Post-start probe wired into `CodebaseDeps.postStartProbe`. */
+    postStartProbe?: DaemonAliveProbe
+  },
 ): {
     spawnRunner: SpawnRunner
     sshRunner: SshRunner
     credStore: CredentialStore
     warn: (message: string) => void
     modeLookup?: (dir: string) => PersistedMode | undefined
+    postStartProbe?: DaemonAliveProbe
   } {
+  const spawnTimeoutMs = options?.spawnTimeoutMs ?? DEFAULT_CLI_TIMEOUT_MS
+  const spawnKillGraceMs = options?.spawnKillGraceMs ?? 2_000
   const spawnRunner: SpawnRunner = (command, args) => {
     const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
+    let settled = false
+    let timeoutTimer: NodeJS.Timeout | undefined
+    let killTimer: NodeJS.Timeout | undefined
     child.stdout?.on('data', (d: Buffer) => { stdout += d.toString() })
     child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+    const clearTimers = (): void => {
+      if (timeoutTimer !== undefined) { clearTimeout(timeoutTimer); timeoutTimer = undefined }
+      if (killTimer !== undefined) { clearTimeout(killTimer); killTimer = undefined }
+    }
+    const killWithEscalation = (): void => {
+      if (settled) return
+      try { child.kill('SIGTERM') } catch { /* already gone */ }
+      if (killTimer === undefined) {
+        killTimer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* already gone */ } }, spawnKillGraceMs)
+        killTimer.unref?.()
+      }
+    }
     const promise = new Promise<{ code: number; stdout: string; stderr: string; signal: NodeJS.Signals | null }>((resolveExit) => {
-      child.on('error', (err) => { resolveExit({ code: 1, stdout, stderr: `${stderr}\n${String(err)}`, signal: null }) })
+      const settle = (value: { code: number; stdout: string; stderr: string; signal: NodeJS.Signals | null }): void => {
+        if (settled) return
+        settled = true
+        clearTimers()
+        resolveExit(value)
+      }
+      child.on('error', (err) => { settle({ code: 1, stdout, stderr: `${stderr}\n${String(err)}`, signal: null }) })
       // F2: capture the signal so success gating can distinguish a clean exit
       // from a kill (a signaled "exit" is not a success).
-      child.on('close', (code, signal) => { resolveExit({ code: code ?? 1, stdout, stderr, signal }) })
+      child.on('close', (code, signal) => { settle({ code: code ?? 1, stdout, stderr, signal }) })
     })
+    // Bounded spawn: a hung `vectr start` / ssh must not hold
+    // `withLocalDaemonLock` forever. SIGTERM first (clean shutdown), SIGKILL
+    // after the grace window; the timeout is annotated on stderr so callers
+    // that surface stderr (startLocalDaemon) report the cause.
+    timeoutTimer = setTimeout(() => {
+      stderr += `\nspawn timeout after ${spawnTimeoutMs}ms: SIGTERM, then SIGKILL after ${spawnKillGraceMs}ms`
+      killWithEscalation()
+    }, spawnTimeoutMs)
+    timeoutTimer.unref?.()
     return {
       promise,
       kill() {
-        child.kill('SIGTERM')
+        killWithEscalation()
       },
     } satisfies SpawnHandle
   }
@@ -2248,6 +2403,7 @@ export function buildCodebaseDeps(
     ...(modesPath !== undefined
       ? { modeLookup: (dir: string) => lookupMode(modesPath, dir) }
       : {}),
+    ...(options?.postStartProbe !== undefined ? { postStartProbe: options.postStartProbe } : {}),
   }
 }
 
@@ -2291,14 +2447,32 @@ export function registerCodebaseRoutes(
   codebasesPath: string,
   secretsPath: string,
   instancesPath: string = DEFAULT_INSTANCES_FILE,
-  config?: { daemonHttpTimeoutMs?: number; modesPath?: string },
+  config?: {
+    daemonHttpTimeoutMs?: number
+    daemonTcpTimeoutMs?: number
+    modesPath?: string
+    /** Per-spawn timeout for `vectr start` (default `DEFAULT_CLI_TIMEOUT_MS`). */
+    cliTimeoutMs?: number
+  },
 ): void {
   const webServer = ctx.get('webServer')
   if (webServer === undefined) {
     ctx.logger.warn('vectr-client: webServer service unavailable; skipping /api/vectr/codebases* routes')
     return
   }
-  const deps = buildCodebaseDeps(ctx, secretsPath, config?.modesPath)
+  // Same production wiring as the startup-heal path in `apply`: the manual
+  // start route must gate `status: 'up'` on a post-start probe of the freshly
+  // bound port, and `vectr start` must be bounded by the configured CLI
+  // timeout — otherwise a spawn that reports a port but never answers is
+  // persisted as `up` (the bilibili-tv failure) and a hung spawn holds the
+  // local-daemon lock indefinitely.
+  const deps = buildCodebaseDeps(ctx, secretsPath, config?.modesPath, {
+    ...(config?.cliTimeoutMs !== undefined ? { spawnTimeoutMs: config.cliTimeoutMs } : {}),
+    postStartProbe: daemonAliveProbe(ctx, {
+      daemonHttpTimeoutMs: config?.daemonHttpTimeoutMs ?? DEFAULT_DAEMON_HTTP_TIMEOUT_MS,
+      daemonTcpTimeoutMs: config?.daemonTcpTimeoutMs ?? DEFAULT_DAEMON_TCP_TIMEOUT_MS,
+    }),
+  })
   const httpTimeoutMs = config?.daemonHttpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS
   const modesPath = config?.modesPath
 

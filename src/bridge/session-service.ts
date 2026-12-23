@@ -48,6 +48,8 @@ export interface SessionServiceOptions {
   statusTimeoutMs?: number
   recallTimeoutMs?: number
   upgradeTimeoutMs?: number
+  /** Budget for `startWorkspace` to observe a ready endpoint (default 10_000ms). */
+  startReadyTimeoutMs?: number
   defaultHost?: string
   /**
    * Plugin-side mode store (`~/.dsh/vectr-modes.json`). When provided, a verified
@@ -75,6 +77,7 @@ export class SessionVectrService implements ISessionStatusService {
   private readonly statusTimeoutMs: number
   private readonly recallTimeoutMs: number
   private readonly upgradeTimeoutMs: number
+  private readonly startReadyTimeoutMs: number
   private readonly defaultHost: string
   private readonly modesPath: string | undefined
   private readonly modeStoreWarn: ((message: string) => void) | undefined
@@ -87,6 +90,10 @@ export class SessionVectrService implements ISessionStatusService {
     this.cliRunner = options.cliRunner
     this.statusTimeoutMs = options.statusTimeoutMs ?? 5_000
     this.recallTimeoutMs = options.recallTimeoutMs ?? 10_000
+    this.startReadyTimeoutMs =
+      typeof options.startReadyTimeoutMs === 'number' && options.startReadyTimeoutMs > 0
+        ? options.startReadyTimeoutMs
+        : 10_000
     const envTimeout = process.env.VECTR_UPGRADE_TIMEOUT_MS
       ? parseInt(process.env.VECTR_UPGRADE_TIMEOUT_MS.trim(), 10)
       : undefined
@@ -297,7 +304,7 @@ export class SessionVectrService implements ISessionStatusService {
       }
     }
 
-    const probeDeadline = Date.now() + 10_000
+    const probeDeadline = Date.now() + this.startReadyTimeoutMs
     let readyInstance: InstanceEntry | undefined
     let readyStatus: VectrStatus | undefined
 
@@ -316,14 +323,19 @@ export class SessionVectrService implements ISessionStatusService {
     }
 
     if (!readyInstance) {
+      // A registry entry alone is NOT readiness: `vectr start` may have
+      // written a record while the daemon hangs on HTTP. Returning
+      // ok:true here made the GUI show a started daemon that never
+      // answered. Always report failure, but keep port/pid/stdout/stderr
+      // so the caller can diagnose what actually happened.
       const fallbackInst = await this.instanceResolver.resolveForWorkspace(normWs)
       return {
-        ok: fallbackInst !== undefined,
+        ok: false,
+        error: 'Daemon process started but endpoint did not become ready in time',
         port: fallbackInst?.port,
         pid: fallbackInst?.pid,
         stdout: startRes.stdout,
         stderr: startRes.stderr,
-        ...(fallbackInst ? {} : { error: 'Daemon process started but endpoint did not become ready in time' }),
       }
     }
 

@@ -27,6 +27,34 @@ export type SkipReason = 'PROCESS_DEAD_ESRCH' | 'PORT_CLOSED' | 'HTTP_PROBE_TIME
  * deduplicating slashes, and removing trailing slashes (preserves '/' for root).
  */
 export declare function normalizeWorkspacePath(p?: string | null): string;
+/** Degradation verdict for a LIVE daemon whose `/v1/status` payload is suspect. */
+export interface DegradationVerdict {
+    /** `true` when the daemon answers but its reported state is anomalous. */
+    degraded: boolean;
+    /** Human-readable anomaly; absent when not degraded. */
+    degradedReason?: string;
+}
+/**
+ * Classify a live daemon's `/v1/status` payload as healthy or degraded.
+ *
+ * This is deliberately NOT a liveness check: the daemon already answered, so
+ * `live` stays `true` and `error`/`reason` stay unset. Degradation means
+ * "answers, but do not trust it as healthy":
+ *
+ *  - `fully_ready === false` while `reindex_in_progress === false` explicitly:
+ *    the daemon claims it is not ready yet nothing is indexing — a stalled
+ *    initial index. A normal first index (`fully_ready === false` WITH
+ *    `reindex_in_progress === true`) and a daemon that omits the flag are
+ *    both NOT degraded.
+ *  - `indexed_files > 0` with `total_chunks === 0`: files were indexed but
+ *    produced no chunks (an empty repo, `0/0` with `fully_ready`, is fine).
+ *  - Negative counters (`indexed_files` / `total_chunks` / `notes_count`)
+ *    or a non-empty unparseable `last_indexed`, or an empty `embed_model`:
+ *    corrupt payload.
+ *  - `processing_ms` (escape-hatch field) above 10_000: the status call
+ *    itself is pathological even though it returned.
+ */
+export declare function evaluateDegradation(status: VectrStatus): DegradationVerdict;
 /** Result of the combined liveness diagnosis. */
 export interface AliveDiagnosis {
     /** `true` only when the process layer AND the HTTP layer both pass. */

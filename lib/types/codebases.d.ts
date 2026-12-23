@@ -88,6 +88,16 @@ export interface CodebaseDeps {
      * this plugin starts comes back in the mode the user chose, not in `full`.
      */
     modeLookup?: (dir: string) => PersistedMode | undefined;
+    /**
+     * Post-start liveness check for {@link startLocalDaemon} /
+     * {@link startUnregisteredLocalDaemon}. When supplied (production wires
+     * `daemonAliveProbe`), `status: 'up'` is persisted only after the freshly
+     * bound port answers; a failed probe throws and nothing is persisted.
+     * Absent (unit fakes) preserves the legacy spawn-only behaviour.
+     */
+    postStartProbe?: DaemonAliveProbe;
+    /** Attempts for the post-start probe (default 3, 50ms apart). */
+    postStartProbeAttempts?: number;
 }
 /** Validation regex for a slug (also used to derive `serverName`). */
 export declare const SLUG_PATTERN: RegExp;
@@ -435,6 +445,16 @@ export declare function healLocalCodebase(deps: CodebaseDeps, metaPath: string, 
  * @throws when the entry is not local, has no path, or `vectr start` fails.
  */
 export declare function startLocalDaemon(deps: CodebaseDeps, metaPath: string, entry: CodebaseEntry): Promise<LocalDaemonStartOutcome>;
+/**
+ * Start a LOCAL daemon for a workspace that has NO entry in
+ * `vectr-codebases.json` (DSH-discovered or instances.json-only, e.g.
+ * bilibili-tv). Identical spawn + post-start-probe behaviour to
+ * {@link startLocalDaemon}, but it NEVER writes the codebase registry:
+ * `persist()` is slug-keyed, so persisting a synthetic entry would silently
+ * register a workspace the user never registered. The daemon itself records
+ * itself in `instances.json` via `vectr start`, which is all heal needs.
+ */
+export declare function startUnregisteredLocalDaemon(deps: CodebaseDeps, workspace: string): Promise<LocalDaemonStartOutcome>;
 /**
  * Ensure a remote codebase's SSH tunnel is up, reopening it when dead. This is
  * the self-healing fix for the "tunnel died, `status:'up'` lied" production

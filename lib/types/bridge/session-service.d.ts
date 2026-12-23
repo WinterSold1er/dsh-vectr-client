@@ -16,6 +16,8 @@ export interface SessionServiceOptions {
     statusTimeoutMs?: number;
     recallTimeoutMs?: number;
     upgradeTimeoutMs?: number;
+    /** Budget for `startWorkspace` to observe a ready endpoint (default 10_000ms). */
+    startReadyTimeoutMs?: number;
     defaultHost?: string;
     /**
      * Plugin-side mode store (`~/.dsh/vectr-modes.json`). When provided, a verified
@@ -42,6 +44,7 @@ export declare class SessionVectrService implements ISessionStatusService {
     private readonly statusTimeoutMs;
     private readonly recallTimeoutMs;
     private readonly upgradeTimeoutMs;
+    private readonly startReadyTimeoutMs;
     private readonly defaultHost;
     private readonly modesPath;
     private readonly modeStoreWarn;

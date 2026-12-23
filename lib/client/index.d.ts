@@ -51,6 +51,10 @@ interface WorkspaceView {
     error?: string;
     /** Precise liveness-failure reason enum from the host; absent when live. */
     reason?: string;
+    /** Host-reported degraded state for a live daemon (e.g. index not fully_ready); absent/false on healthy rows. */
+    degraded?: boolean;
+    /** Human-readable degraded diagnostic from the host; only meaningful when `degraded` is true. */
+    degradedReason?: string;
     /** Human title from the DSH workspace registry (not-started rows carry it). */
     title?: string;
     status?: {
@@ -63,6 +67,7 @@ interface WorkspaceView {
         fully_ready?: boolean;
         reindex_in_progress?: boolean;
         embed_model?: string;
+        processing_ms?: number;
         [key: string]: unknown;
     };
 }
@@ -185,6 +190,24 @@ export declare function WorkspaceCard(props: {
     busySlug: string | null;
     onCreated: () => void;
 }): ReactNode;
+/** How often {@link WorkspaceConsole} re-fetches so a daemon that degrades (or
+ * recovers) after mount is not frozen on its first `online` reading. */
+export declare const WORKSPACE_POLL_INTERVAL_MS = 10000;
+/** Poll `refresh` every `intervalMs` (default {@link WORKSPACE_POLL_INTERVAL_MS}).
+ *
+ * The in-flight guard keeps ticks from stacking: while a refresh is still
+ * pending, later ticks are skipped, and a rejection releases the guard instead
+ * of wedging polling forever. The returned disposer clears the interval and
+ * blocks any tick racing teardown — `WorkspaceConsole` returns it from its
+ * mount effect, so unmount clears the timer.
+ *
+ * Extracted from the component because the headless specs render with
+ * `renderToStaticMarkup`, which never runs effects; the scheduler is real
+ * `setInterval` code, exercised directly with fake timers. */
+export declare function startWorkspacePolling(options: {
+    refresh: () => Promise<void> | void;
+    intervalMs?: number;
+}): () => void;
 /** The full merged console panel (workspaces + their codebases). */
 export declare function WorkspaceConsole(): ReactNode;
 /** The console's whole visual tree, driven purely by props: no hooks, no fetch.

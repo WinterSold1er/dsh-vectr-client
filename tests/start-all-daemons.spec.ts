@@ -295,6 +295,15 @@ describe('POST /api/vectr/daemons/start-all', () => {
     })
   })
 
+  it('surfaces a per-workspace failure through the warn sink, not only the return value', async () => {
+    const { deps, warns } = fakeDeps(() => instances([entry(5401, '/ws/x')]), {
+      start: () => ({ ok: false, error: 'vectr start: port 5401 in use' }),
+    })
+    const result = await startAllDaemons(deps, {})
+    expect(result.failed).toBe(1)
+    expect(warns.some((w) => w.includes('/ws/x') && w.includes('port 5401 in use'))).toBe(true)
+  })
+
   it('a spawn that never answers the post-start probe is failed, not "started"', async () => {
     const { deps } = fakeDeps(() => instances([entry(5501, '/ws/slow')]), {
       start: () => ({ ok: true }),

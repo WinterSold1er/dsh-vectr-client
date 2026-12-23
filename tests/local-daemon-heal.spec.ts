@@ -26,8 +26,10 @@ import {
   loadCodebases,
   saveCodebases,
   startLocalDaemon,
+  startUnregisteredLocalDaemon,
   type CodebaseDeps,
   type CodebaseEntry,
+  type DaemonAliveProbe,
   type SpawnHandle,
   type SpawnRunner,
 } from '../src/codebases.ts'
@@ -205,6 +207,55 @@ describe('startLocalDaemon — port stability is the contract', () => {
     await expect(startLocalDaemon(deps, metaPath, localEntry())).rejects.toThrow(/did not report a port/)
   })
 
+  it('persists up only after a passing post-start probe', async () => {
+    saveCodebases(metaPath, [localEntry({ status: 'down' })])
+    const { deps, calls } = makeDeps([{ stdout: JSON.stringify({ status: 'ready', port: 8766 }) }])
+    const postStartProbe = vi.fn<DaemonAliveProbe>(async () => true)
+    deps.postStartProbe = postStartProbe
+    const outcome = await startLocalDaemon(deps, metaPath, localEntry({ status: 'down' }))
+    expect(outcome.port).toBe(8766)
+    expect(postStartProbe).toHaveBeenCalledWith({ host: '127.0.0.1', port: 8766, workspace: '/home/csy/Work/demo' })
+    expect(calls).toHaveLength(1)
+    expect(loadCodebases(metaPath)[0]?.status).toBe('up')
+  })
+
+  it('throws with stderr/cause and does NOT write up when post-start probe fails', async () => {
+    saveCodebases(metaPath, [localEntry({ status: 'down', error: 'daemon offline' })])
+    const { deps } = makeDeps([{ stdout: JSON.stringify({ status: 'ready', port: 8766 }), stderr: 'bind warning' }])
+    deps.postStartProbe = vi.fn<DaemonAliveProbe>(async () => false)
+    await expect(startLocalDaemon(deps, metaPath, localEntry({ status: 'down' })))
+      .rejects.toThrow(/reported port 8766 but post-start probe failed.*bind warning/s)
+    const [written] = loadCodebases(metaPath)
+    expect(written?.status).toBe('down')
+    expect(written?.error).toBe('daemon offline')
+  })
+
+  it('throws when post-start probe throws, preserving metadata', async () => {
+    saveCodebases(metaPath, [localEntry({ status: 'down' })])
+    const { deps } = makeDeps([{ stdout: JSON.stringify({ status: 'ready', port: 8766 }), stderr: 'child-stderr' }])
+    deps.postStartProbe = vi.fn<DaemonAliveProbe>(async () => { throw new Error('probe boom') })
+    await expect(startLocalDaemon(deps, metaPath, localEntry({ status: 'down' })))
+      .rejects.toThrow(/probe boom/)
+    expect(loadCodebases(metaPath)[0]?.status).toBe('down')
+  })
+
+  it('starts an unregistered workspace without writing any codebase metadata', async () => {
+    const { deps, calls } = makeDeps([{ stdout: JSON.stringify({ status: 'ready', port: 8999 }) }])
+    deps.postStartProbe = vi.fn<DaemonAliveProbe>(async () => true)
+    const outcome = await startUnregisteredLocalDaemon(deps, '/home/csy/Work/bilibili-tv')
+    expect(outcome.port).toBe(8999)
+    expect(calls[0]?.args).toEqual(['start', '--path', '/home/csy/Work/bilibili-tv', '--json'])
+    expect(existsSync(metaPath)).toBe(false)
+  })
+
+  it('unregistered start fails post-start probe without creating metadata', async () => {
+    const { deps } = makeDeps([{ stdout: JSON.stringify({ status: 'ready', port: 8999 }), stderr: 'hang' }])
+    deps.postStartProbe = vi.fn<DaemonAliveProbe>(async () => false)
+    await expect(startUnregisteredLocalDaemon(deps, '/home/csy/Work/bilibili-tv'))
+      .rejects.toThrow(/reported port 8999 but post-start probe failed.*hang/)
+    expect(existsSync(metaPath)).toBe(false)
+  })
+
   it('refuses a remote entry (no local daemon to start)', async () => {
     const { deps, calls } = makeDeps()
     await expect(startLocalDaemon(deps, metaPath, localEntry({ type: 'remote' })))
@@ -323,15 +374,31 @@ describe('healLocalCodebase — port reconciliation against the daemon registry'
     expect(warn).not.toHaveBeenCalled()
   })
 
-  it('keys the lookup on the owning workspace, falling back to the path', async () => {
+  it('keys the lookup on the directory the daemon serves, falling back to the owning workspace', async () => {
+    // The real shape: codebase `vnm` is filed under the owning workspace
+    // /home/csy/Work/two, while its daemon serves /home/csy/Work/vnm — and the
+    // registry keys that daemon by the directory it serves (`vectr start --path`).
+    // Keying the lookup on the owning workspace is exactly what rewrote 8786 → 8783.
     const { deps } = makeDeps()
     const lookup = vi.fn(() => undefined)
-    await healLocalCodebase(deps, metaPath, localEntry({ workspace: '/home/csy/Work/demo' }), async () => true, lookup)
-    expect(lookup).toHaveBeenCalledWith('/home/csy/Work/demo')
+    await healLocalCodebase(
+      deps,
+      metaPath,
+      localEntry({ path: '/home/csy/Work/vnm', workspace: '/home/csy/Work/two' }),
+      async () => true,
+      lookup,
+    )
+    expect(lookup).toHaveBeenCalledWith('/home/csy/Work/vnm')
 
+    // No `workspace` field at all: still keyed on the served path.
     const second = vi.fn(() => undefined)
-    await healLocalCodebase(deps, metaPath, withoutWorkspace(), async () => true, second)
-    expect(second).toHaveBeenCalledWith('/home/csy/Work/demo')
+    await healLocalCodebase(deps, metaPath, withoutWorkspace({ path: '/home/csy/Work/vnm' }), async () => true, second)
+    expect(second).toHaveBeenCalledWith('/home/csy/Work/vnm')
+
+    // No usable path either: the owning workspace is the only directory such metadata names.
+    const third = vi.fn(() => undefined)
+    await healLocalCodebase(deps, metaPath, localEntry({ path: '', workspace: '/home/csy/Work/demo' }), async () => true, third)
+    expect(third).toHaveBeenCalledWith('/home/csy/Work/demo')
   })
 })
 

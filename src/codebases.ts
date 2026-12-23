@@ -12,6 +12,7 @@
  */
 
 import { homedir, tmpdir } from 'node:os'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -121,6 +122,16 @@ export interface CodebaseDeps {
    * this plugin starts comes back in the mode the user chose, not in `full`.
    */
   modeLookup?: (dir: string) => PersistedMode | undefined
+  /**
+   * Post-start liveness check for {@link startLocalDaemon} /
+   * {@link startUnregisteredLocalDaemon}. When supplied (production wires
+   * `daemonAliveProbe`), `status: 'up'` is persisted only after the freshly
+   * bound port answers; a failed probe throws and nothing is persisted.
+   * Absent (unit fakes) preserves the legacy spawn-only behaviour.
+   */
+  postStartProbe?: DaemonAliveProbe
+  /** Attempts for the post-start probe (default 3, 50ms apart). */
+  postStartProbeAttempts?: number
 }
 
 /** Validation regex for a slug (also used to derive `serverName`). */
@@ -1274,6 +1285,40 @@ export async function startLocalDaemon(
   metaPath: string,
   entry: CodebaseEntry,
 ): Promise<LocalDaemonStartOutcome> {
+  return startLocalDaemonCore(deps, entry, { persistMetaPath: metaPath })
+}
+
+/**
+ * Start a LOCAL daemon for a workspace that has NO entry in
+ * `vectr-codebases.json` (DSH-discovered or instances.json-only, e.g.
+ * bilibili-tv). Identical spawn + post-start-probe behaviour to
+ * {@link startLocalDaemon}, but it NEVER writes the codebase registry:
+ * `persist()` is slug-keyed, so persisting a synthetic entry would silently
+ * register a workspace the user never registered. The daemon itself records
+ * itself in `instances.json` via `vectr start`, which is all heal needs.
+ */
+export async function startUnregisteredLocalDaemon(
+  deps: CodebaseDeps,
+  workspace: string,
+): Promise<LocalDaemonStartOutcome> {
+  const slug = `unregistered-${createHash('sha256').update(workspace).digest('hex').slice(0, 8)}`
+  const entry: CodebaseEntry = {
+    id: slug,
+    slug,
+    type: 'local',
+    path: workspace,
+    workspace,
+    serverName: `vectr_${slug}`,
+    status: 'down',
+  }
+  return startLocalDaemonCore(deps, entry, {})
+}
+
+async function startLocalDaemonCore(
+  deps: CodebaseDeps,
+  entry: CodebaseEntry,
+  opts: { persistMetaPath?: string },
+): Promise<LocalDaemonStartOutcome> {
   if (entry.type !== 'local') {
     throw new Error(`startLocalDaemon: ${entry.slug} is not a local codebase`)
   }
@@ -1312,6 +1357,32 @@ export async function startLocalDaemon(
       throw new Error(`vectr start did not report a port for ${entry.slug}`)
     }
 
+    // Post-start probe BEFORE persisting `up`: a JSON port alone does not
+    // prove the daemon answers (the spawn may have returned while the
+    // daemon hung on HTTP — the exact bilibili-tv failure). On failure,
+    // throw with the child's stderr and the probe cause and write nothing.
+    if (deps.postStartProbe) {
+      const attempts = deps.postStartProbeAttempts ?? 3
+      let lastError: unknown
+      let alive = false
+      for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        try {
+          alive = await deps.postStartProbe({ host: DEFAULT_HOST, port: parsed.port, workspace: entry.path })
+        } catch (error) {
+          lastError = error
+        }
+        if (alive) break
+        if (attempt < attempts) await sleep(50)
+      }
+      if (!alive) {
+        const cause = lastError !== undefined ? `: ${String(lastError)}` : ''
+        throw new Error(
+          `vectr start for ${entry.slug} reported port ${parsed.port} but post-start probe failed${cause}`
+          + (result.stderr ? `: ${result.stderr}` : ''),
+        )
+      }
+    }
+
     const previousPort = entry.localPort
     const portChanged = previousPort !== undefined && previousPort !== parsed.port
     if (portChanged) {
@@ -1321,9 +1392,11 @@ export async function startLocalDaemon(
       )
     }
 
-    const next: CodebaseEntry = { ...entry, localPort: parsed.port, status: 'up' }
-    delete next.error
-    persist(metaPath, next)
+    if (opts.persistMetaPath !== undefined) {
+      const next: CodebaseEntry = { ...entry, localPort: parsed.port, status: 'up' }
+      delete next.error
+      persist(opts.persistMetaPath, next)
+    }
 
     return { slug: entry.slug, port: parsed.port, portChanged, previousPort }
   })

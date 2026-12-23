@@ -28,7 +28,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { readInstancesFile, type InstanceEntry, type InstancesFile } from './registry'
 import { normalizeMode, normalizePath } from './domain/rules'
-import { DEFAULT_TCP_TIMEOUT_MS, diagnoseDaemon, fetchStatus, type SkipReason, type VectrStatus } from './probe'
+import { DEFAULT_TCP_TIMEOUT_MS, diagnoseDaemon, evaluateDegradation, fetchStatus, type SkipReason, type VectrStatus } from './probe'
 import { DEFAULT_CODEBASES_FILE, loadCodebases } from './codebases'
 
 // Re-exported so existing importers (and tests) keep resolving VectrStatus
@@ -147,6 +147,17 @@ export interface WorkspaceView {
   error?: string
   /** Parsed `/v1/status` payload; present only when `live` and the call succeeded. */
   status?: VectrStatus
+  /**
+   * Live-but-suspect signal: `true` when the daemon passed liveness but its
+   * status payload is anomalous (see {@link evaluateDegradation}) or the
+   * second `/v1/status` fetch in this scan failed after the first probe
+   * passed. Absent/`false` on healthy rows; never set on non-live rows —
+   * non-live rows carry `error`/`reason` instead. Consumers render this as a
+   * degraded pill with {@link degradedReason}, not as offline.
+   */
+  degraded?: boolean
+  /** Why a live row is degraded; present only when `degraded` is `true`. */
+  degradedReason?: string
 }
 
 /** Outcome of a {@link triggerIndex} call. */
@@ -242,6 +253,23 @@ export async function scanWorkspaces(
       } satisfies WorkspaceView
     }
     const status = await fetchStatus(entry, timeoutMs)
+    // The liveness probe already proved this daemon answers once. If the
+    // second fetch fails, the daemon is intermittent, not dead: keep it
+    // `live` (the registry record is real) but flag it degraded so the GUI
+    // does not show a clean online row for a hung/intermittent daemon.
+    if (status === undefined) {
+      return {
+        workspace: entry.workspace,
+        port: entry.port,
+        ...(entry.pid !== undefined ? { pid: entry.pid } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        live: true,
+        registered: isRegistered(entry.workspace),
+        degraded: true,
+        degradedReason: 'second status probe failed after liveness probe passed (intermittent /v1/status)',
+      } satisfies WorkspaceView
+    }
+    const degradation = evaluateDegradation(status)
     return {
       workspace: entry.workspace,
       port: entry.port,
@@ -249,7 +277,10 @@ export async function scanWorkspaces(
       ...(mode !== undefined ? { mode } : {}),
       live: true,
       registered: isRegistered(entry.workspace),
-      ...(status !== undefined ? { status } : {}),
+      status,
+      ...(degradation.degraded
+        ? { degraded: true, degradedReason: degradation.degradedReason }
+        : {}),
     } satisfies WorkspaceView
   }))
 

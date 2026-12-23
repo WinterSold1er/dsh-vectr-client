@@ -67,6 +67,10 @@ interface WorkspaceView {
   error?: string
   /** Precise liveness-failure reason enum from the host; absent when live. */
   reason?: string
+  /** Host-reported degraded state for a live daemon (e.g. index not fully_ready); absent/false on healthy rows. */
+  degraded?: boolean
+  /** Human-readable degraded diagnostic from the host; only meaningful when `degraded` is true. */
+  degradedReason?: string
   /** Human title from the DSH workspace registry (not-started rows carry it). */
   title?: string
   status?: {
@@ -79,6 +83,7 @@ interface WorkspaceView {
     fully_ready?: boolean
     reindex_in_progress?: boolean
     embed_model?: string
+    processing_ms?: number
     [key: string]: unknown
   }
 }
@@ -670,7 +675,8 @@ export function WorkspaceCard(props: {
   const s = view.status
 const memOnly = isMemoryOnly(view.mode)
   const langs = languagesLabel(s?.languages)
-  const diagnostic = view.reason ?? view.error
+  const diagnostic = view.reason ?? view.error ?? view.degradedReason
+  const degraded = view.degraded === true
   return (
     <article className="vectr-card">
       <div className="vectr-card-head">
@@ -708,6 +714,16 @@ const memOnly = isMemoryOnly(view.mode)
           {view.registered === false
             ? <span className="vectr-pill vectr-pill-pending" title="no record in vectr-codebases.json">unregistered</span>
             : null}
+          {/* A live-but-degraded daemon must not read as a plain healthy `online` row:
+              the error-toned pill plus the diagnostic below carry the host's reason. */}
+          {degraded
+            ? (
+              <span className="vectr-pill vectr-pill-error" title={view.degradedReason ?? 'daemon degraded'}>
+                <span className="vectr-pill-dot" aria-hidden="true" />
+                degraded
+              </span>
+            )
+            : null}
         </div>
         <div className="vectr-card-actions">
           <button
@@ -737,7 +753,7 @@ const memOnly = isMemoryOnly(view.mode)
       </div>
 
       {diagnostic !== undefined
-        ? <p className="vectr-card-diagnostic" title={view.error ?? diagnostic}>{diagnostic}</p>
+        ? <p className="vectr-card-diagnostic" title={diagnostic}>{diagnostic}</p>
         : null}
 
       <dl className="vectr-facts">
@@ -757,6 +773,14 @@ const memOnly = isMemoryOnly(view.mode)
           <dt className="vectr-fact-label">languages</dt>
           <dd className="vectr-fact-value" title={languagesTitle(s?.languages)}>{langs === '' ? '—' : langs}</dd>
         </div>
+        {typeof s?.processing_ms === 'number'
+          ? (
+            <div className="vectr-fact">
+              <dt className="vectr-fact-label">processing</dt>
+              <dd className="vectr-fact-value" title="daemon processing time">{`${s.processing_ms}ms`}</dd>
+            </div>
+          )
+          : null}
       </dl>
 
       {expanded
@@ -777,6 +801,50 @@ const memOnly = isMemoryOnly(view.mode)
   )
 }
 
+/** How often {@link WorkspaceConsole} re-fetches so a daemon that degrades (or
+ * recovers) after mount is not frozen on its first `online` reading. */
+export const WORKSPACE_POLL_INTERVAL_MS = 10_000
+
+/** Poll `refresh` every `intervalMs` (default {@link WORKSPACE_POLL_INTERVAL_MS}).
+ *
+ * The in-flight guard keeps ticks from stacking: while a refresh is still
+ * pending, later ticks are skipped, and a rejection releases the guard instead
+ * of wedging polling forever. The returned disposer clears the interval and
+ * blocks any tick racing teardown — `WorkspaceConsole` returns it from its
+ * mount effect, so unmount clears the timer.
+ *
+ * Extracted from the component because the headless specs render with
+ * `renderToStaticMarkup`, which never runs effects; the scheduler is real
+ * `setInterval` code, exercised directly with fake timers. */
+export function startWorkspacePolling(options: {
+  refresh: () => Promise<void> | void
+  intervalMs?: number
+}): () => void {
+  const intervalMs = options.intervalMs ?? WORKSPACE_POLL_INTERVAL_MS
+  let inFlight = false
+  let stopped = false
+  const tick = (): void => {
+    if (stopped || inFlight) return
+    inFlight = true
+    let result: Promise<void> | void
+    try {
+      result = options.refresh()
+    } catch {
+      inFlight = false
+      return
+    }
+    void Promise.resolve(result).then(
+      () => { inFlight = false },
+      () => { inFlight = false },
+    )
+  }
+  const id = setInterval(tick, intervalMs)
+  return (): void => {
+    stopped = true
+    clearInterval(id)
+  }
+}
+
 /** The full merged console panel (workspaces + their codebases). */
 export function WorkspaceConsole(): ReactNode {
   const [wsViews, setWsViews] = useState<WorkspaceView[] | null>(null)
@@ -789,21 +857,25 @@ export function WorkspaceConsole(): ReactNode {
   const [flash, setFlash] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
 
-  const refresh = (): void => {
+  const refresh = async (): Promise<void> => {
     setLoading(true)
     setWsError(null)
     setCbError(null)
-    void loadConsoleData()
-      .then((data) => {
-        setWsViews(data.wsViews)
-        setCbViews(data.cbViews)
-        setWsError(data.wsError)
-        setCbError(data.cbError)
-      })
-      .finally(() => setLoading(false))
+    try {
+      const data = await loadConsoleData()
+      setWsViews(data.wsViews)
+      setCbViews(data.cbViews)
+      setWsError(data.wsError)
+      setCbError(data.cbError)
+    } finally {
+      setLoading(false)
+    }
   }
 
-  useEffect(() => { refresh() }, [])
+  useEffect(() => {
+    void refresh()
+    return startWorkspacePolling({ refresh })
+  }, [])
 
   const reindex = (port: number): void => {
     setBusyPort(port)

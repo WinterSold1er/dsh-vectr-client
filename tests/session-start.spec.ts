@@ -95,6 +95,52 @@ describe('SessionVectrService.startWorkspace', () => {
     expect(result.pid).toBe(1234)
     expect(mockCliRunner.start).toHaveBeenCalledWith({ workspace: '/home/csy/project' })
   })
+
+  it('returns ok:false with error when endpoint never becomes ready, even with a registry entry', async () => {
+    const mockCliRunner: IVectrCliRunner = {
+      init: vi.fn(),
+      restart: vi.fn(),
+      start: vi.fn().mockResolvedValue({ ok: true, stdout: 'started-out', stderr: 'started-err' }),
+    }
+    const mockResolver: IInstanceResolver = {
+      resolveForWorkspace: vi.fn().mockResolvedValue({ workspace: '/home/csy/project', port: 8788, pid: 1234 }),
+      getAll: vi.fn().mockResolvedValue({}),
+    }
+    const mockApiClient: IVectrApiClient = {
+      getStatus: vi.fn().mockResolvedValue(undefined),
+      triggerIndex: vi.fn(),
+      recall: vi.fn(),
+      resume: vi.fn(),
+    }
+    const service = new SessionVectrService({
+      cliRunner: mockCliRunner,
+      instanceResolver: mockResolver,
+      apiClient: mockApiClient,
+      codebaseService: { listForWorkspace: vi.fn().mockResolvedValue([]) },
+      startReadyTimeoutMs: 300,
+    })
+    const result = await service.startWorkspace({ workspace: '/home/csy/project' })
+    expect(result.ok).toBe(false)
+    expect(result.error).toMatch(/not.*ready|did not become ready/i)
+    expect(result.port).toBe(8788)
+    expect(result.pid).toBe(1234)
+    expect(result.stdout).toBe('started-out')
+    expect(result.stderr).toBe('started-err')
+  })
+
+  it('returns ok:false when no registry entry exists after start', async () => {
+    const service = new SessionVectrService({
+      cliRunner: { init: vi.fn(), restart: vi.fn(), start: vi.fn().mockResolvedValue({ ok: true, stdout: 'o', stderr: 'e' }) } as IVectrCliRunner,
+      instanceResolver: { resolveForWorkspace: vi.fn().mockResolvedValue(undefined), getAll: vi.fn().mockResolvedValue({}) },
+      apiClient: { getStatus: vi.fn().mockResolvedValue(undefined), triggerIndex: vi.fn(), recall: vi.fn(), resume: vi.fn() },
+      codebaseService: { listForWorkspace: vi.fn().mockResolvedValue([]) },
+      startReadyTimeoutMs: 200,
+    })
+    const result = await service.startWorkspace({ workspace: '/home/csy/project' })
+    expect(result.ok).toBe(false)
+    expect(result.error).toBeDefined()
+    expect(result.port).toBeUndefined()
+  })
 })
 
 describe('POST /api/vectr/session-start route', () => {
