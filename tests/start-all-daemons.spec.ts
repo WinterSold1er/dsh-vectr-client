@@ -189,6 +189,75 @@ describe('POST /api/vectr/daemons/start-all', () => {
     expect(byWorkspace.get('/ws/boom')?.error).toContain('boom: vectr start exploded')
   })
 
+  it('re-reads the registry before probing: a daemon started since the snapshot is already-running, not respawned', async () => {
+    // First read: stale record (dead pid/port from before a heal sweep).
+    // Every later read: the live record that sweep wrote. Probing the stale
+    // record would spawn a duplicate on a new port and orphan this one.
+    const stale = instances([{ workspace: '/ws/just-started', port: 5101, pid: 111 } as InstanceEntry])
+    const fresh = instances([{ workspace: '/ws/just-started', port: 5201, pid: 222 } as InstanceEntry])
+    let reads = 0
+    const { deps, starts, probes } = fakeDeps(() => { reads += 1; return reads === 1 ? stale : fresh }, {
+      probe: e => ({ alive: e.port === 5201, reason: 'PROCESS_DEAD_ESRCH' }),
+    })
+    const result = await startAllDaemons(deps, {})
+    expect(starts).toHaveLength(0)
+    expect(probes).toEqual(['/ws/just-started'])
+    expect(result).toEqual({
+      ok: true, started: 0, alreadyRunning: 1, failed: 0,
+      results: [{ workspace: '/ws/just-started', port: 5201, status: 'already-running' }],
+    })
+  })
+
+  it('probes a fresh registry record before starting a discovered-only workspace', async () => {
+    // Discovery-only in the initial snapshot, but a live daemon was
+    // registered for it before the extras phase ran.
+    const ws = realDir('extras-fresh')
+    const fresh = instances([{ workspace: ws, port: 5301, pid: 333 } as InstanceEntry])
+    let reads = 0
+    const { deps, starts } = fakeDeps(() => { reads += 1; return reads === 1 ? {} : fresh }, {
+      probe: e => ({ alive: e.port === 5301, reason: 'PORT_CLOSED' }),
+      discover: () => [{ workspace: ws }],
+    })
+    const result = await startAllDaemons(deps, {})
+    expect(starts).toHaveLength(0)
+    expect(result.results).toEqual([{ workspace: ws, port: 5301, status: 'already-running' }])
+  })
+
+  it('falls back to the snapshot record when the pre-probe registry refresh throws', async () => {
+    const stale = instances([{ workspace: '/ws/refresh-throws', port: 5101, pid: 111 } as InstanceEntry])
+    const fresh = instances([{ workspace: '/ws/refresh-throws', port: 5201, pid: 222 } as InstanceEntry])
+    let reads = 0
+    const { deps, starts, warns } = fakeDeps(() => {
+      reads += 1
+      if (reads === 2) throw new Error('registry vanished')
+      return reads === 1 ? stale : fresh
+    }, {
+      probe: e => ({ alive: e.port === 5201, reason: 'PROCESS_DEAD_ESRCH' }),
+    })
+    const result = await startAllDaemons(deps, {})
+    expect(starts).toHaveLength(1)
+    expect(warns).toEqual([expect.stringContaining('cannot refresh daemon registry')])
+    expect(result.results).toEqual([{ workspace: '/ws/refresh-throws', port: 5201, status: 'started' }])
+  })
+
+  it('proceeds to start a discovered-only workspace when its fresh registry read throws', async () => {
+    const ws = realDir('extras-refresh-throws')
+    const fresh = instances([{ workspace: ws, port: 5301, pid: 333 } as InstanceEntry])
+    let reads = 0
+    const { deps, starts, warns } = fakeDeps(() => {
+      reads += 1
+      if (reads === 2) throw new Error('registry vanished')
+      return reads === 1 ? {} : fresh
+    }, {
+      probe: e => ({ alive: e.port === 5301, reason: 'PORT_CLOSED' }),
+      discover: () => [{ workspace: ws }],
+    })
+    const result = await startAllDaemons(deps, {})
+    expect(starts).toHaveLength(1)
+    expect(warns).toEqual([expect.stringContaining('cannot refresh daemon registry')])
+    expect(result.results).toEqual([{ workspace: ws, port: 5301, status: 'started' }])
+  })
+
   it('empty (or missing) registry reports zero of everything', async () => {
     const { state, res } = captureRes()
     const { deps, starts, probes } = fakeDeps(() => undefined)

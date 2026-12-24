@@ -1070,6 +1070,10 @@ export async function startupHeal(
     ctx.logger.warn(`vectr-client: cannot load codebases at ${codebasesPath} (${String(error)}); registered-codebase heal skipped, instances/discovery heal continues`)
   }
   // Normalized daemon directories already handled by a registered entry.
+  // Only `daemonDirectoryOf(entry)` (`entry.path`, what instances.json keys
+  // by) counts: `entry.workspace` is merely the owning workspace, so a dead
+  // instances.json record for it must still be healed below — covering it
+  // here would skip that heal forever.
   const covered = new Set<string>()
   for (const entry of registeredEntries) {
     const dir = daemonDirectoryOf(entry)
@@ -1097,6 +1101,14 @@ export async function startupHeal(
       // disturbed.
       // Sequential await prevents port allocation collisions on startup.
       try {
+        // Re-read the registry per entry: an earlier entry in this sweep may
+        // have just started a daemon (rewriting instances.json), and the
+        // startup snapshot would still carry its dead pid/port.
+        try {
+          startupInstances = readInstancesFile(ctx, instancesPath)
+        } catch (error) {
+          ctx.logger.warn(`vectr-client: cannot refresh daemon registry at ${instancesPath} (${String(error)}); using startup snapshot for ${entry.slug}`)
+        }
         const truth = localRegistryTruth(startupInstances, entry)
         if (truth.kind === 'own-port-registered') {
           ctx.logger.info(
@@ -1129,6 +1141,14 @@ export async function startupHeal(
   // heal, so a dead bilibili-tv record stayed dead until a manual start.
   // A live record is left alone (probe first, like registered codebases);
   // a dead one is started without registering it.
+  // Fresh view for this phase: the registered phase above may have started
+  // daemons and rewritten instances.json; probing the startup snapshot here
+  // would re-start workspaces the sweep just brought up.
+  try {
+    startupInstances = readInstancesFile(ctx, instancesPath)
+  } catch (error) {
+    ctx.logger.warn(`vectr-client: cannot refresh daemon registry at ${instancesPath} (${String(error)}); instances heal uses startup snapshot`)
+  }
   const seenInstancePorts = new Set<number>()
   for (const inst of Object.values(startupInstances ?? {})) {
     if (typeof inst?.workspace !== 'string' || inst.workspace === '' || typeof inst?.port !== 'number') continue
@@ -1184,6 +1204,17 @@ export async function startupHeal(
         ctx.logger.warn(`vectr-client: startup heal: no such workspace directory: ${root.workspace}`)
         continue
       }
+      // Probe before starting, like the registered/instances phases: the
+      // startup snapshot may predate a daemon this sweep (or a prior apply)
+      // just started for this workspace, and spawning again would bind a
+      // second port and orphan the first via the hash-keyed registry write.
+      let freshRecord: InstanceEntry | undefined
+      try {
+        freshRecord = resolveInstanceExact(readInstancesFile(ctx, instancesPath) ?? {}, root.workspace)
+      } catch (error) {
+        ctx.logger.warn(`vectr-client: cannot refresh daemon registry at ${instancesPath} (${String(error)}); starting discovered workspace ${root.workspace} without a liveness check`)
+      }
+      if (freshRecord !== undefined && await probe({ host: freshRecord.host ?? DEFAULT_HOST, port: freshRecord.port, workspace: freshRecord.workspace })) continue
       await startUnregisteredLocalDaemon(deps, root.workspace)
       ctx.logger.info(`vectr-client: started unregistered local vectr daemon for discovered workspace ${root.workspace}`)
     } catch (err) {
@@ -1339,31 +1370,35 @@ export function apply(ctx: Context, config: Config = {}): void {
   } catch (err) {
     ctx.logger.warn(`vectr-client: mode store harvest skipped: ${String(err)}`)
   }
+  // ONE serialized boot sweep under the local-daemon lock: startupHeal first,
+  // then the auto-start sweep. Firing the two independently let them interleave
+  // (each start takes the lock per entry while the start-all sweep held it for
+  // the whole pass), so the second sweep probed the first sweep's stale
+  // snapshot and spawned duplicates on new ports, orphaning the live daemons.
+  // Holding the lock across both makes a re-entrant `apply()` (host reload)
+  // queue behind the in-flight sweep instead of racing it; the second sweep
+  // then re-reads the registry and probes live daemons, so it is a no-op.
+  // Inner `withLocalDaemonLock` calls from heal/start are re-entrant via the
+  // lock's async context. Fire-and-forget: `apply` is sync in the host
+  // contract, and neither sweep's latency nor rejection may reach `apply`.
   try {
     const deps = buildCodebaseDeps(ctx, resolved.secretsPath, resolved.modesPath, {
       spawnTimeoutMs: resolved.cliTimeoutMs,
       postStartProbe: daemonAliveProbe(ctx, resolved),
     })
-    void startupHeal(deps, codebasesPath, instancesPath, ctx, resolved, { discover: defaultWorkspaceDiscovery(ctx) }).catch((err) => {
-      ctx.logger.warn(`vectr-client: startup heal failed: ${String(err)}`)
-    })
-  } catch (err) {
-    ctx.logger.warn(`vectr-client: startup codebase heal skipped: ${String(err)}`)
-  }
-  // Auto-start every known workspace's daemon (registry ∪ DSH discovery) once
-  // per host boot. Fire-and-forget: `apply` is sync in the host contract, the
-  // sweep is serialized behind the same local-daemon lock as every other start,
-  // and neither its latency nor a rejection may reach `apply`.
-  if (resolved.autoStartDaemons) {
-    void withLocalDaemonLock(() => startAllDaemons(buildStartAllDeps(ctx, instancesPath, resolved), {}))
-      .then((sweep) => {
+    void withLocalDaemonLock(async () => {
+      await startupHeal(deps, codebasesPath, instancesPath, ctx, resolved, { discover: defaultWorkspaceDiscovery(ctx) })
+      if (resolved.autoStartDaemons) {
+        const sweep = await startAllDaemons(buildStartAllDeps(ctx, instancesPath, resolved), {})
         ctx.logger.info(
           `vectr-client: auto-start daemons: ${sweep.started} started, ${sweep.alreadyRunning} already running, ${sweep.failed} failed`,
         )
-      })
-      .catch((err) => {
-        ctx.logger.warn(`vectr-client: auto-start daemons failed: ${String(err)}`)
-      })
+      }
+    }).catch((err) => {
+      ctx.logger.warn(`vectr-client: startup codebase heal failed: ${String(err)}`)
+    })
+  } catch (err) {
+    ctx.logger.warn(`vectr-client: startup codebase heal skipped: ${String(err)}`)
   }
   const handles = new Map<Agent, ConnectionHandle>()
   const codebaseHandles = new Map<Agent, ConnectionHandle[]>()
@@ -1778,9 +1813,20 @@ export async function startAllDaemons(deps: StartAllDeps, body: unknown): Promis
     const extraRoots = entry.extra_roots
 
     try {
-      const before = await deps.probe(entry)
+      // Re-read before probing: the sweep snapshot was taken once, but a
+      // daemon started since (by the heal sweep or a prior apply) rewrote
+      // instances.json with a live pid/port. Probing the stale record hits
+      // the dead pid and spawns a duplicate on a new port, orphaning the
+      // live daemon when the hash-keyed registry write overwrites it.
+      let current: InstanceEntry = entry
+      try {
+        current = resolveInstanceExact(deps.readInstances() ?? {}, entry.workspace) ?? entry
+      } catch (error) {
+        deps.warn?.(`vectr-client: cannot refresh daemon registry (${String(error)}); probing snapshot record for ${entry.workspace}`)
+      }
+      const before = await deps.probe(current)
       if (before.alive) {
-        results.push({ workspace: entry.workspace, port: entry.port, status: 'already-running' })
+        results.push({ workspace: entry.workspace, port: current.port, status: 'already-running' })
         continue
       }
 
@@ -1899,6 +1945,20 @@ export async function startAllDaemons(deps: StartAllDeps, body: unknown): Promis
     }
 
     try {
+      // Probe before starting, like the registry sweep: a daemon may have
+      // been started for this workspace since the initial snapshot (the
+      // extras list was filtered against that snapshot), and spawning again
+      // would orphan it. A live fresh record is reported already-running.
+      let fresh: InstanceEntry | undefined
+      try {
+        fresh = resolveInstanceExact(deps.readInstances() ?? {}, workspace)
+      } catch (error) {
+        deps.warn?.(`vectr-client: cannot refresh daemon registry (${String(error)}); starting discovered workspace ${workspace} without a liveness check`)
+      }
+      if (fresh !== undefined && (await deps.probe(fresh)).alive) {
+        results.push({ workspace, port: fresh.port, status: 'already-running' })
+        continue
+      }
       const started = await deps.start({
         workspace,
         memoryOnly: mode === 'memory_only',

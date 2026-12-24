@@ -67,7 +67,7 @@ describe('Local daemon startup serialization and concurrency lock', () => {
     }
   }
 
-  it('passes entry.workspace to DaemonAliveProbe when workspace is present', async () => {
+  it('probes the daemon directory (entry.path), not the owning entry.workspace', async () => {
     saveCodebases(metaPath, [makeLocalEntry('demo1', { workspace: '/home/csy/Workspace/custom' })])
     const probe = vi.fn<DaemonAliveProbe>(async () => true)
     const deps: CodebaseDeps = {
@@ -89,10 +89,13 @@ describe('Local daemon startup serialization and concurrency lock', () => {
 
     expect(result).toBe('alive')
     expect(probe).toHaveBeenCalledTimes(1)
+    // The daemon was registered with `vectr start --path entry.path`, so its
+    // /v1/status workspace_root is entry.path; probing with the owning
+    // workspace would trip WORKSPACE_MISMATCH and respawn a live daemon.
     expect(probe).toHaveBeenCalledWith({
       host: '127.0.0.1',
       port: 8766,
-      workspace: '/home/csy/Workspace/custom',
+      workspace: '/home/csy/Work/demo1',
     })
   })
 

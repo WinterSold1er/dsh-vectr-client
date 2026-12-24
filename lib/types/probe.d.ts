@@ -49,7 +49,8 @@ export interface DegradationVerdict {
  *  - `indexed_files > 0` with `total_chunks === 0`: files were indexed but
  *    produced no chunks (an empty repo, `0/0` with `fully_ready`, is fine).
  *  - Negative counters (`indexed_files` / `total_chunks` / `notes_count`)
- *    or a non-empty unparseable `last_indexed`, or an empty `embed_model`:
+ *    or a non-empty unparseable `last_indexed` (except the `'never'`
+ *    never-indexed sentinel), or an empty `embed_model`:
  *    corrupt payload.
  *  - `processing_ms` (escape-hatch field) above 10_000: the status call
  *    itself is pathological even though it returned.

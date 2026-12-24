@@ -173,20 +173,33 @@ const inProgressLocalPorts = new Set<number>()
 const healLocks = new Map<string, Promise<EnsureTunnelResult>>()
 
 /**
- * AsyncLocalStorage context tracking whether the current async execution context
- * already holds the local daemon startup lock. Provides re-entrancy so
- * `healLocalCodebase` can safely invoke `startLocalDaemon` without self-deadlocking.
+ * Shared state for the process-wide local daemon startup mutex: an
+ * AsyncLocalStorage tracking whether the current async execution context
+ * already holds the lock (re-entrancy, so `healLocalCodebase` can safely
+ * invoke `startLocalDaemon` without self-deadlocking) plus the promise-chain
+ * queue serializing startup/heal operations one after another.
+ *
+ * Kept on `globalThis` under a `Symbol.for` key, not module scope: an HMR
+ * re-import creates a fresh module scope, and a module-local ALS/queue would
+ * silently drop the serialization for operations split across instances.
  */
-const localDaemonLockStorage = new AsyncLocalStorage<boolean>()
+interface LocalDaemonLockState {
+  storage: AsyncLocalStorage<boolean>
+  queue: Promise<unknown>
+}
+const LOCAL_DAEMON_LOCK_KEY = Symbol.for('dsh-vectr-client.localDaemonLock')
 
-/**
- * Promise-chain queue ensuring all local daemon startup and heal operations
- * within the process run strictly serialized, one after another.
- * Prevents multiple daemons from concurrently probing and starting at the exact
- * same instant, which would otherwise race on free port discovery and fail
- * with EADDRINUSE.
- */
-let localDaemonQueue: Promise<unknown> = Promise.resolve()
+function localDaemonLockState(): LocalDaemonLockState {
+  // Cast: globalThis has no declared slot for this symbol; the cast is the
+  // single typed seam for the shared state.
+  const global = globalThis as unknown as Record<symbol, LocalDaemonLockState | undefined>
+  let state = global[LOCAL_DAEMON_LOCK_KEY]
+  if (state === undefined) {
+    state = { storage: new AsyncLocalStorage<boolean>(), queue: Promise.resolve() }
+    global[LOCAL_DAEMON_LOCK_KEY] = state
+  }
+  return state
+}
 
 /**
  * Execute a local daemon operation under the process-wide startup mutex.
@@ -194,18 +207,19 @@ let localDaemonQueue: Promise<unknown> = Promise.resolve()
  * Fault-tolerant: failure of one queued operation does not reject or stall the queue.
  */
 export function withLocalDaemonLock<T>(fn: () => Promise<T>): Promise<T> {
-  if (localDaemonLockStorage.getStore()) {
+  const state = localDaemonLockState()
+  if (state.storage.getStore()) {
     return fn()
   }
-  const run = () => localDaemonLockStorage.run(true, fn)
-  const next = localDaemonQueue.then(run, run)
-  localDaemonQueue = next.catch(() => {})
+  const run = () => state.storage.run(true, fn)
+  const next = state.queue.then(run, run)
+  state.queue = next.catch(() => {})
   return next
 }
 
 /** Test seam to reset the local daemon lock queue. */
 export function _resetLocalDaemonLockForTests(): void {
-  localDaemonQueue = Promise.resolve()
+  localDaemonLockState().queue = Promise.resolve()
 }
 
 /** Sentinel `workspace` for old entries that cannot be inferred during migration. */
@@ -1248,8 +1262,13 @@ export async function healLocalCodebase(
       reconciled = true
     }
 
-    const workspace = entry.workspace ?? entry.path
-    if (typeof target.localPort === 'number' && (await probe({ host, port: target.localPort, workspace }))) {
+    // Probe identity must be the directory the daemon serves (`entry.path`,
+    // what `vectr start --path` registered), not the owning `entry.workspace`:
+    // `diagnoseDaemon` rejects a `workspace_root` mismatch, so probing with
+    // the owning workspace would judge a live secondary daemon dead and
+    // spawn a duplicate on a new port.
+    const workspace = daemonDirectoryOf(entry)
+    if (typeof workspace === 'string' && typeof target.localPort === 'number' && (await probe({ host, port: target.localPort, workspace }))) {
       return reconciled ? 'reconciled' : 'alive'
     }
     await startLocalDaemon(deps, metaPath, target)

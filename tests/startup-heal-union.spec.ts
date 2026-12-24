@@ -103,6 +103,59 @@ describe('startupHeal union', () => {
     expect(calls[0]?.[2]).toBe(ws)
   })
 
+  it('still heals a dead instances record for the owning workspace of a registered entry', async () => {
+    // Counterexample to covering `entry.workspace`: the registered daemon
+    // serves `daemonDir` (its instances.json key), while `owner` is only
+    // the owning workspace. A dead instances record for `owner` is a
+    // distinct daemon and must be healed (`start --path owner`), not
+    // suppressed by the registered entry.
+    const daemonDir = join(dir, 'daemon-dir')
+    const owner = join(dir, 'owner')
+    mkdirSync(daemonDir)
+    mkdirSync(owner)
+    saveCodebases(codebasesPath, [{ id: 'reg', slug: 'reg', type: 'local', path: daemonDir, workspace: owner, serverName: 'vectr_reg', localPort: 1, status: 'down' }])
+    writeFileSync(instancesPath, JSON.stringify({ dead: { workspace: owner, port: 8807, mode: 'full', host: '127.0.0.1' } }))
+    const { deps, calls } = spawnDeps(() => 8997)
+    await startupHeal(deps, codebasesPath, instancesPath, makeCtx(), makeConfig(instancesPath, codebasesPath))
+    expect(calls).toHaveLength(2)
+    expect(calls[0]).toEqual(['start', '--path', daemonDir, '--json'])
+    expect(calls[1]).toEqual(['start', '--path', owner, '--json'])
+  })
+
+  it('does not spawn for a discovered workspace whose daemon appeared mid-sweep', async () => {
+    // The initial snapshot says the discovered workspace is dead (port 1).
+    // While the registered entry heals, its spawn records a LIVE daemon for
+    // the discovered workspace. The instances phase re-reads the registry
+    // before probing, so it sees the live record and skips the workspace
+    // (marking it covered) before the discovery phase ever runs; the
+    // discovery phase's own fresh probe is a second guard on the same
+    // mid-sweep race.
+    const regWs = join(dir, 'reg-one')
+    const discoveredWs = join(dir, 'appeared')
+    mkdirSync(regWs)
+    mkdirSync(discoveredWs)
+    const server = createServer((_req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ fully_ready: true, workspace_root: discoveredWs })) })
+    servers.push(server)
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+    const livePort = (server.address() as AddressInfo).port
+    saveCodebases(codebasesPath, [{ id: 'reg', slug: 'reg', type: 'local', path: regWs, workspace: regWs, serverName: 'vectr_reg', localPort: 1, status: 'down' }])
+    writeFileSync(instancesPath, JSON.stringify({ dead: { workspace: discoveredWs, port: 1, mode: 'full', host: '127.0.0.1' } }))
+    const calls: string[][] = []
+    const deps: CodebaseDeps = {
+      spawnRunner: (_cmd, args) => {
+        calls.push(args)
+        writeFileSync(instancesPath, JSON.stringify({ live: { workspace: discoveredWs, port: livePort, pid: process.pid, mode: 'full', host: '127.0.0.1' } }))
+        return { promise: Promise.resolve({ code: 0, stdout: JSON.stringify({ status: 'ready', port: 8996 }), stderr: '', signal: null }), kill() {} }
+      },
+      sshRunner: () => { throw new Error('ssh unused') },
+      credStore: { set: () => {}, get: () => undefined, unset: () => {} },
+      warn: vi.fn(),
+    }
+    await startupHeal(deps, codebasesPath, instancesPath, makeCtx(), makeConfig(instancesPath, codebasesPath), { discover: () => [{ workspace: discoveredWs }] })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toEqual(['start', '--path', regWs, '--json'])
+  })
+
   it('skips a non-loopback instance entry (remote tunnel territory)', async () => {
     writeFileSync(instancesPath, JSON.stringify({ remote: { workspace: '/home/csy/Work/x', port: 1, host: '192.0.2.1' } }))
     const { deps, calls } = spawnDeps(() => 8996)

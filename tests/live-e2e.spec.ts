@@ -121,7 +121,11 @@ describe('vectr-client live daemon e2e', () => {
     : describe.skip
 
   maybe('against the real daemon', () => {
-    const [key, entry] = usable!
+    // `describe.skip` still runs this callback at collection time, so the
+    // old ports (8765/8767) being gone must skip cleanly, not destructure
+    // `undefined`. Never fall back to a random live daemon here.
+    if (!usable) return
+    const [key, entry] = usable
     const workspaceCwd = entry.workspace
 
     it('registers mcp__vectr__* tools scoped to the agent and executes vectr_status', async (testCtx) => {

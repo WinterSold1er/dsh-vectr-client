@@ -84,7 +84,8 @@ export interface DegradationVerdict {
  *  - `indexed_files > 0` with `total_chunks === 0`: files were indexed but
  *    produced no chunks (an empty repo, `0/0` with `fully_ready`, is fine).
  *  - Negative counters (`indexed_files` / `total_chunks` / `notes_count`)
- *    or a non-empty unparseable `last_indexed`, or an empty `embed_model`:
+ *    or a non-empty unparseable `last_indexed` (except the `'never'`
+ *    never-indexed sentinel), or an empty `embed_model`:
  *    corrupt payload.
  *  - `processing_ms` (escape-hatch field) above 10_000: the status call
  *    itself is pathological even though it returned.
@@ -101,7 +102,10 @@ export function evaluateDegradation(status: VectrStatus): DegradationVerdict {
   if (status.fully_ready === false && status.reindex_in_progress === false) {
     return bad('not fully_ready and reindex_in_progress=false (stalled initial index)')
   }
-  if (typeof status.last_indexed === 'string' && status.last_indexed.trim() !== '' && Number.isNaN(Date.parse(status.last_indexed))) {
+  // 'never' is the daemon's sentinel for "never indexed" (the client renders
+  // a missing value the same way), not a corrupt timestamp: only a genuinely
+  // unparseable non-sentinel value is degraded.
+  if (typeof status.last_indexed === 'string' && status.last_indexed.trim() !== '' && status.last_indexed.trim().toLowerCase() !== 'never' && Number.isNaN(Date.parse(status.last_indexed))) {
     return bad(`unparseable last_indexed '${status.last_indexed}' in /v1/status`)
   }
   if (typeof status.embed_model === 'string' && status.embed_model === '') {

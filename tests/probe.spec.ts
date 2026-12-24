@@ -188,6 +188,11 @@ describe('evaluateDegradation (live-but-degraded signal)', () => {
     expect(evaluateDegradation({ indexed_files: 0, total_chunks: 0, fully_ready: true })).toEqual({ degraded: false })
   })
 
+  it("'never' last_indexed is the never-indexed sentinel, not degraded", () => {
+    expect(evaluateDegradation({ fully_ready: true, last_indexed: 'never' })).toEqual({ degraded: false })
+    expect(evaluateDegradation({ fully_ready: true, last_indexed: ' Never ' })).toEqual({ degraded: false })
+  })
+
   it('unparseable last_indexed and absurd processing_ms are degraded', () => {
     expect(evaluateDegradation({ fully_ready: true, last_indexed: 'not-a-date' }).degraded).toBe(true)
     const slow = evaluateDegradation({ fully_ready: true, processing_ms: 20_000 })
