@@ -16,11 +16,11 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve, sep } from 'node:path'
-import { evaluateReadiness, isPortListening, type ReadinessVerdict } from './probe'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { evaluateReadiness, isPortListening, isValidTcpPort, normalizeWorkspacePath, type ReadinessVerdict } from './probe'
 import { DEFAULT_HOST, WORKSPACE_KEY_LENGTH, resolveInstance, type InstanceEntry, type InstancesFile } from './registry'
 import { isReservedPrimarySlug, isSystemPrimarySlug } from './domain'
-import { modeStartFlags, type PersistedMode } from './modes'
+import { modeStartFlags, resolveStartMode, type PersistedMode } from './modes'
 import type {
   CodebaseAuth,
   CodebaseEntry,
@@ -28,6 +28,10 @@ import type {
   CodebaseStatus,
   CodebaseType,
 } from './domain/types'
+
+// Single workspace-path normalization (probe.ts): `./`/`..` resolved lexically,
+// empty -> ''. Re-exported so existing importers keep resolving it here.
+export { normalizeWorkspacePath }
 
 export type {
   CodebaseAuth,
@@ -743,22 +747,6 @@ function tunnelPidFrom(stdout: string): number | undefined {
  * @param workspace - absolute workspace path the remote daemon serves.
  */
 /**
- * Normalize a workspace path: trim whitespace, convert backslashes, collapse
- * duplicate slashes, and strip trailing slashes (preserves '/' for root).
- * This is the single normalization used inside this module — including
- * {@link instancesForWorkspace} — so a registry record stored as
- * `/ws//demo/` and a daemon directory requested as ` /ws/demo ` match.
- * (The fuller probe-layer normalizer in `probe.ts` agrees on every input
- * except the empty string, which this module's callers treat as root.)
- */
-export function normalizeWorkspacePath(p: string): string {
-  if (typeof p !== 'string') return ''
-  const trimmed = p.trim().replace(/\\/g, '/').replace(/\/+/g, '/')
-  const stripped = trimmed.replace(/\/+$/, '')
-  return stripped === '' ? '/' : stripped
-}
-
-/**
  * Probe whether a remote vectr daemon is alive on loopback port `port`.
  * Returns true if the daemon responds on /v1/status, false if dead/stale or unreachable.
  */
@@ -1187,15 +1175,23 @@ export type DaemonReadinessProbe = (target: { host: string; port: number; worksp
  * workspace may carry a dead primary record plus a live record under a
  * foreign key, and checking only the primary is how a second daemon got
  * spawned over a live one.
+ *
+ * Dedupe is by (host, port, pid) — never by port alone: a dead record and a
+ * live record for the same workspace on the SAME port (stale pid 111 in
+ * front of live pid 222) are distinct candidates, and port-only dedupe
+ * skipped the live one and spawned a duplicate. Invalid ports are dropped
+ * before any probe, and an empty workspace matches nothing.
  */
 export function instancesForWorkspace(instances: InstancesFile, workspace: string): InstanceEntry[] {
   const wanted = normalizeWorkspacePath(workspace)
-  const seen = new Set<number>()
+  if (wanted === '') return []
+  const seen = new Set<string>()
   const out: InstanceEntry[] = []
   for (const record of Object.values(instances)) {
-    if (typeof record?.workspace !== 'string' || typeof record?.port !== 'number') continue
-    if (normalizeWorkspacePath(record.workspace) !== wanted || seen.has(record.port)) continue
-    seen.add(record.port)
+    if (typeof record?.workspace !== 'string' || !isValidTcpPort(record?.port)) continue
+    const key = `${record.host ?? DEFAULT_HOST}:${record.port}:${record.pid ?? ''}`
+    if (normalizeWorkspacePath(record.workspace) !== wanted || seen.has(key)) continue
+    seen.add(key)
     out.push(record)
   }
   return out.sort((a, b) => a.port - b.port)
@@ -1209,31 +1205,58 @@ export function instancesForWorkspace(instances: InstancesFile, workspace: strin
  * counts as dead for that record (the probe is the liveness authority; a
  * hang must not block the spawn decision forever).
  *
+ * When `fallback` (the metadata `entry.localPort`) is supplied it is probed
+ * too, after the registry records: a live daemon whose record was pruned or
+ * overwritten must not be duplicated just because the registry is empty.
+ * The probe is workspace-validating (production `daemonAliveProbe` checks
+ * `/v1/status` `workspace_root`), so a foreign daemon on that port does not
+ * count. The fallback is skipped when a registry record on the same
+ * host:port was already probed.
+ *
  * FAIL-CLOSED on a registry READ error: a throwing `readInstances` (corrupt /
  * unreadable `instances.json`) propagates instead of returning `undefined`,
  * because "cannot see the registry" is not evidence that no daemon runs.
  * Spawning on that basis is exactly how the duplicate-daemon incident
  * happened, so the caller must surface the error and spawn nothing.
  */
-export async function findLiveLocalInstance(deps: CodebaseDeps, workspace: string): Promise<InstanceEntry | undefined> {
-  if (deps.readInstances === undefined) return undefined
+export async function findLiveLocalInstance(
+  deps: CodebaseDeps,
+  workspace: string,
+  fallback?: { readonly host?: string | undefined; readonly port?: number | undefined },
+): Promise<InstanceEntry | undefined> {
+  if (deps.readInstances === undefined && fallback?.port === undefined) return undefined
   let instances: InstancesFile | undefined
-  try {
-    instances = deps.readInstances()
-  } catch (error) {
-    throw new Error(
-      `vectr-client: cannot read daemon registry for pre-spawn reuse check of ${workspace}: ${String(error)}`,
-      { cause: error },
-    )
-  }
-  if (instances === undefined) return undefined
-  if (deps.postStartProbe === undefined) return undefined
-  for (const record of instancesForWorkspace(instances, workspace)) {
+  if (deps.readInstances !== undefined) {
     try {
-      if (await deps.postStartProbe({ host: record.host ?? DEFAULT_HOST, port: record.port, workspace: record.workspace })) return record
+      instances = deps.readInstances()
+    } catch (error) {
+      throw new Error(
+        `vectr-client: cannot read daemon registry for pre-spawn reuse check of ${workspace}: ${String(error)}`,
+        { cause: error },
+      )
+    }
+  }
+  const postStartProbe = deps.postStartProbe
+  if (postStartProbe === undefined) return undefined
+  const probed = new Set<string>()
+  const probeRecord = async (record: InstanceEntry): Promise<boolean> => {
+    const key = `${record.host ?? DEFAULT_HOST}:${record.port}`
+    probed.add(key)
+    try {
+      return await postStartProbe({ host: record.host ?? DEFAULT_HOST, port: record.port, workspace: record.workspace })
     } catch (error) {
       deps.warn?.(`vectr-client: pre-spawn probe failed for ${record.host ?? DEFAULT_HOST}:${record.port} (${workspace}): ${String(error)}`)
+      return false
     }
+  }
+  if (instances !== undefined) {
+    for (const record of instancesForWorkspace(instances, workspace)) {
+      if (await probeRecord(record)) return record
+    }
+  }
+  if (fallback !== undefined && isValidTcpPort(fallback.port) && !probed.has(`${fallback.host ?? DEFAULT_HOST}:${fallback.port}`)) {
+    const record: InstanceEntry = { workspace, port: fallback.port, host: fallback.host ?? DEFAULT_HOST }
+    if (await probeRecord(record)) return record
   }
   return undefined
 }
@@ -1418,6 +1441,11 @@ export async function startUnregisteredLocalDaemon(
   deps: CodebaseDeps,
   workspace: string,
 ): Promise<LocalDaemonStartOutcome> {
+  // Defence in depth behind the primary /start route validation: a blank or
+  // relative workspace must never reach `vectr start --path`.
+  if (typeof workspace !== 'string' || workspace.trim() === '' || !isAbsolute(workspace.trim())) {
+    throw new Error('workspace must be a non-empty absolute path')
+  }
   const slug = `unregistered-${createHash('sha256').update(workspace).digest('hex').slice(0, 8)}`
   const entry: CodebaseEntry = {
     id: slug,
@@ -1452,29 +1480,52 @@ async function startLocalDaemonCore(
     // and orphaned the first. Re-reading here (not trusting a caller's stale
     // snapshot) also closes the queue race: a second call queued behind an
     // in-flight start sees the record the first start just wrote.
-    const live = await findLiveLocalInstance(deps, entry.path)
+    const live = await findLiveLocalInstance(deps, entry.path, { port: entry.localPort })
     if (live !== undefined) {
       const previousPort = entry.localPort
       const portChanged = previousPort !== undefined && previousPort !== live.port
       if (portChanged) {
         deps.warn?.(
           `vectr-client: codebase ${entry.slug} reusing live daemon on port ${live.port} (metadata recorded ${previousPort ?? 'unset'}); ` +
-          'sessions bound to the old port must open a new session to pick the new endpoint up',
+            'sessions bound to the old port must open a new session to pick the new endpoint up',
         )
       }
-      if (opts.persistMetaPath !== undefined && (portChanged || entry.status !== 'up' || entry.error !== undefined)) {
+      // Persist whenever the write would record something new: a changed
+      // port, a missing localPort, a non-up status, or a stale error. The
+      // old condition dropped the missing-localPort case (status already
+      // 'up' + no error + no previous port) and left the metadata portless.
+      if (opts.persistMetaPath !== undefined && (portChanged || entry.localPort === undefined || entry.status !== 'up' || entry.error !== undefined)) {
         const next: CodebaseEntry = { ...entry, localPort: live.port, status: 'up' }
         delete next.error
         persist(opts.persistMetaPath, next)
       }
       return { slug: entry.slug, port: live.port, portChanged, previousPort, reused: true }
     }
-    // The mode key is the DAEMON DIRECTORY (`path || workspace`), the same key
-    // the registry sweep and the mode store use. No record -> no flag ->
-    // `vectr start`'s own `full` default, i.e. unchanged behaviour.
-    // `lookupMode` normalizes the key itself (same rules as the mode store writes
-    // them), so the daemon directory is passed through untouched.
-    const flags = modeStartFlags(deps.modeLookup?.(daemonDirectoryOf(entry) ?? entry.path))
+    // Mode precedence, same as the start-all sweep: the mode recorded on a
+    // fresh registry record for the daemon directory first, then the mode
+    // the plugin remembered (store), then nothing -> `vectr start`'s own
+    // `full` default. Reading only the store dropped a registry
+    // `memory_only` when the store said `full`. The fresh read is
+    // fail-closed: a registry that was readable for the reuse check but
+    // throws now must not spawn blind.
+    const daemonDirectory = daemonDirectoryOf(entry) ?? entry.path
+    let registryMode: string | undefined
+    if (deps.readInstances !== undefined) {
+      let fresh: InstancesFile | undefined
+      try {
+        fresh = deps.readInstances()
+      } catch (error) {
+        throw new Error(
+          `vectr-client: cannot read daemon registry for mode check of ${entry.path}: ${String(error)}`,
+          { cause: error },
+        )
+      }
+      if (fresh !== undefined) {
+        registryMode = instancesForWorkspace(fresh, daemonDirectory)
+          .find((record) => typeof record.mode === 'string' && record.mode.trim() !== '')?.mode
+      }
+    }
+    const flags = modeStartFlags(resolveStartMode({ registryMode, storedMode: deps.modeLookup?.(daemonDirectory) }))
     const handle = deps.spawnRunner('vectr', ['start', '--path', entry.path, ...flags, '--json'])
     const result = await handle.promise
 

@@ -210,7 +210,10 @@ describe('startLocalDaemon — port stability is the contract', () => {
   it('persists up only after a passing post-start probe', async () => {
     saveCodebases(metaPath, [localEntry({ status: 'down' })])
     const { deps, calls } = makeDeps([{ stdout: JSON.stringify({ status: 'ready', port: 8766 }) }])
-    const postStartProbe = vi.fn<DaemonAliveProbe>(async () => true)
+    // First probe is the pre-spawn entry.localPort fallback (dead); the
+    // post-spawn probe on the freshly bound port answers.
+    let probeCalls = 0
+    const postStartProbe = vi.fn<DaemonAliveProbe>(async () => { probeCalls += 1; return probeCalls > 1 })
     deps.postStartProbe = postStartProbe
     const outcome = await startLocalDaemon(deps, metaPath, localEntry({ status: 'down' }))
     expect(outcome.port).toBe(8766)

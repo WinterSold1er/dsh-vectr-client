@@ -166,7 +166,11 @@ describe('startLocalDaemon — pre-spawn live-instance reuse', () => {
     }
     const { deps, calls } = makeDeps()
     deps.readInstances = () => instances
-    deps.postStartProbe = async () => true
+    // The only registry record is for a DIFFERENT workspace, so it is never
+    // probed; the entry.localPort fallback probe (first call) is dead and
+    // only the post-spawn probe answers — the start must still happen.
+    let probeCalls = 0
+    deps.postStartProbe = async () => { probeCalls += 1; return probeCalls > 1 }
 
     await startLocalDaemon(deps, metaPath, entry())
 

@@ -142,8 +142,10 @@ describe('Remote Codebase Fixes', () => {
     })
 
     it('handles empty or non-string inputs safely', () => {
-      expect(normalizeWorkspacePath('')).toBe('/')
-      expect(normalizeWorkspacePath('   ')).toBe('/')
+      // Unified semantics (reviewer-7 #4/#10): empty is '' — never '/'
+      // (which would match the root daemon) and never the process cwd.
+      expect(normalizeWorkspacePath('')).toBe('')
+      expect(normalizeWorkspacePath('   ')).toBe('')
       expect(normalizeWorkspacePath(null as unknown as string)).toBe('')
       expect(normalizeWorkspacePath(undefined as unknown as string)).toBe('')
     })

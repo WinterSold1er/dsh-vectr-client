@@ -116,8 +116,8 @@ function persistModes(modesPath: string, modes: Record<string, PersistedMode>): 
  * @returns whether the record reached disk.
  */
 export function writeMode(modesPath: string, workspace: string, mode: PersistedMode): boolean {
-  // A blank workspace normalizes to `/`, which would store a mode for the filesystem
-  // root and hand a mode flag to any start that mis-parses a path. Refuse it.
+  // A blank workspace normalizes to `''` (no workspace); refuse it rather than
+  // store a mode under a key no start path can legitimately look up.
   if (typeof workspace !== 'string' || workspace.trim() === '') return false
   const key = normalizeWorkspacePath(workspace)
   const value = toPersistedMode(mode)

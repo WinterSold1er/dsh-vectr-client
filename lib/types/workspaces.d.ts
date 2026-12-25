@@ -22,8 +22,9 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import { type InstanceEntry } from './registry';
-import { type SkipReason, type VectrStatus } from './probe';
+import { normalizeWorkspacePath, type SkipReason, type VectrStatus } from './probe';
 export type { VectrStatus };
+export { normalizeWorkspacePath };
 /** Default per-status request budget before a daemon is treated as unresponsive. */
 export declare const DEFAULT_STATUS_TIMEOUT_MS = 3000;
 /** DSH's own workspace registry (`$DSH_HOME/storages/workspace.json`, `~/.dsh` fallback). */
@@ -35,14 +36,6 @@ export interface DiscoveredWorkspace {
     /** Display title from DSH's workspace registry; absent when it has none. */
     title?: string;
 }
-/**
- * Dedupe key for a workspace path: absolute, trailing separators dropped.
- *
- * The two discovery sources spell the same directory differently (`/a/b`,
- * `/a/b/`, `/a/./b`); without one canonical spelling the union would list a
- * workspace twice.
- */
-export declare function normalizeWorkspacePath(workspace: string): string;
 /**
  * Read every workspace root DSH records, best-effort.
  *

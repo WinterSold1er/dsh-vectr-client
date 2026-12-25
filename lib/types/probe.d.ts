@@ -24,9 +24,25 @@ export type HttpProbe = (entry: InstanceEntry, timeoutMs: number) => Promise<Vec
 export type SkipReason = 'PROCESS_DEAD_ESRCH' | 'PORT_CLOSED' | 'HTTP_PROBE_TIMEOUT' | 'HTTP_PROBE_UNREACHABLE' | 'WORKSPACE_MISMATCH';
 /**
  * Normalize workspace path by trimming whitespace, normalizing slashes,
- * deduplicating slashes, and removing trailing slashes (preserves '/' for root).
+ * deduplicating slashes, resolving `.` / `..` lexically, and removing trailing
+ * slashes (preserves '/' for root). The ONE normalization used by every module
+ * (probe, index, codebases, workspaces, modes, session-service): an empty or
+ * whitespace-only input is `''` — never `'/'` and never the process cwd — so a
+ * missing workspace can never match the filesystem-root daemon. Relative
+ * inputs stay relative; only lexical `.`/`..` resolution is applied, never a
+ * cwd anchor.
  */
 export declare function normalizeWorkspacePath(p?: string | null): string;
+/** `true` when `port` is a usable TCP port: an integer in 1..65535. */
+export declare function isValidTcpPort(port: unknown): port is number;
+/**
+ * Shape gate for a `/v1/status` payload: a plain (non-array) object carrying
+ * at least one recognizably-typed VectrStatus field. A bare foreign 200 such
+ * as `{"ok": true}` or `[]` is not a daemon answer, however well-formed its
+ * HTTP status is. `workspace_root` is checked separately by callers that know
+ * the expected workspace; its presence with a non-string type is invalid here.
+ */
+export declare function isValidVectrStatus(value: unknown): value is VectrStatus;
 /** Degradation verdict for a LIVE daemon whose `/v1/status` payload is suspect. */
 export interface DegradationVerdict {
     /** `true` when the daemon answers but its reported state is anomalous. */

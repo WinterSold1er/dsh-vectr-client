@@ -91,6 +91,8 @@ import {
   DEFAULT_TCP_TIMEOUT_MS,
   diagnoseDaemon,
   fetchStatus,
+  isValidTcpPort,
+  isValidVectrStatus,
   isPortListening,
   type AliveDiagnosis,
 } from './probe'
@@ -347,12 +349,19 @@ export function daemonReadinessProbe(
   config: Pick<Required<Config>, 'daemonHttpTimeoutMs'>,
 ): DaemonReadinessProbe {
   return async ({ host, port, workspace }) => {
+    // Strict identity gate: the post-spawn gate must prove the answer came
+    // from THIS workspace's daemon. A missing/empty/different
+    // `workspace_root` — or any non-VectrStatus 200 (foreign `{"ok":true}`,
+    // `[]`) — is not an answer, whatever the HTTP status was.
+    if (typeof workspace !== 'string' || workspace.trim() === '') return undefined
+    if (!isValidTcpPort(port)) return undefined
     try {
-      const status = await fetchStatus({ workspace: workspace ?? host, port, host }, config.daemonHttpTimeoutMs)
+      const status = await fetchStatus({ workspace, port, host }, config.daemonHttpTimeoutMs)
       if (status === undefined) return undefined
-      if (typeof workspace === 'string' && workspace !== '' && typeof status.workspace_root === 'string' && status.workspace_root.trim() !== '' &&
+      if (!isValidVectrStatus(status)) return undefined
+      if (typeof status.workspace_root !== 'string' || status.workspace_root.trim() === '' ||
         normalizeWorkspacePath(status.workspace_root) !== normalizeWorkspacePath(workspace)) {
-        ctx.logger.warn(`vectr-client: post-start readiness probe for ${host}:${port} answered for ${status.workspace_root}, not ${workspace}`)
+        ctx.logger.warn(`vectr-client: post-start readiness probe for ${host}:${port} answered for ${String(status.workspace_root)}, not ${workspace}`)
         return undefined
       }
       return status
@@ -1789,7 +1798,11 @@ export async function startAllDaemons(deps: StartAllDeps, body: unknown): Promis
     deps.warn?.(`vectr-client: workspace discovery failed: ${String(error)}`)
   }
 
-  const raw = Object.values(deps.readInstances() ?? {})
+  // A throwing initial read propagates (the route answers 500): no snapshot,
+  // no spawn decision. `initialInstances` is also the fallback the fresh-read
+  // failure path below probes before failing closed.
+  const initialInstances = deps.readInstances() ?? {}
+  const raw = Object.values(initialInstances)
   const valid = raw.filter(isValidInstanceEntry)
   const sorted = valid.sort((a, b) => a.port - b.port || a.workspace.localeCompare(b.workspace))
   const results: StartAllEntryResult[] = []
@@ -1860,13 +1873,26 @@ export async function startAllDaemons(deps: StartAllDeps, body: unknown): Promis
       // the dead pid and spawns a duplicate on a new port, orphaning the
       // live daemon when the hash-keyed registry write overwrites it.
       let current: InstanceEntry = entry
-      let freshInstances: InstancesFile | undefined
+      let freshInstances: InstancesFile | undefined = initialInstances
       let freshAttempted = false
+      let freshReadFailed = false
+      let freshError: unknown
       try {
         freshAttempted = true
         freshInstances = deps.readInstances()
-        if (freshInstances !== undefined) current = resolveInstanceExact(freshInstances, entry.workspace) ?? entry
+        if (freshInstances !== undefined) {
+          current = resolveInstanceExact(freshInstances, entry.workspace) ?? entry
+        } else {
+          // Registry file vanished: known-empty, not a failure.
+          freshInstances = {}
+        }
       } catch (error) {
+        // FAIL-CLOSED: probe the snapshot below (a known-live alternate
+        // still counts), but never spawn on an unknown fresh registry.
+        freshReadFailed = true
+        freshError = error
+        freshInstances = initialInstances
+        current = resolveInstanceExact(initialInstances, entry.workspace) ?? entry
         deps.warn?.(`vectr-client: cannot refresh daemon registry (${String(error)}); probing snapshot record for ${entry.workspace}`)
       }
       const before = await deps.probe(current)
@@ -1877,7 +1903,26 @@ export async function startAllDaemons(deps: StartAllDeps, body: unknown): Promis
       // The primary record is dead but another record for the same workspace
       // may be live on a different port; spawn only when NONE answers.
       // Reuse the fresh read above (same snapshot the probe used).
-      const alternate = await liveInstanceForWorkspace(deps, entry.workspace, { instances: freshInstances, attempted: freshAttempted })
+      const lookup = await liveInstanceForWorkspace(deps, entry.workspace, {
+        // A failed fresh read is NOT a successful read of the snapshot: pass
+        // `undefined` so the lookup probes the snapshot as a fallback and
+        // still reports readFailed when nothing live is found.
+        instances: freshReadFailed ? undefined : freshInstances,
+        attempted: freshAttempted,
+        readFailed: freshReadFailed,
+        error: freshError,
+        fallback: initialInstances,
+      })
+      if (lookup.readFailed) {
+        results.push({
+          workspace: entry.workspace,
+          port: null,
+          status: 'failed',
+          error: `cannot refresh daemon registry (${String(lookup.error)}); refusing to spawn without a fresh registry read for ${entry.workspace}`,
+        })
+        continue
+      }
+      const alternate = lookup.instance
       // Any live record for this workspace — on ANY port, under ANY key,
       // including the same port the (transiently dead-probed) primary record
       // names — is already-running. Excluding the primary's port here let a
@@ -2010,18 +2055,41 @@ export async function startAllDaemons(deps: StartAllDeps, body: unknown): Promis
       let fresh: InstanceEntry | undefined
       let freshInstances: InstancesFile | undefined
       let freshAttempted = false
+      let freshReadFailed = false
+      let freshError: unknown
       try {
         freshAttempted = true
         freshInstances = deps.readInstances()
         if (freshInstances !== undefined) fresh = resolveInstanceExact(freshInstances, workspace)
       } catch (error) {
-        deps.warn?.(`vectr-client: cannot refresh daemon registry (${String(error)}); starting discovered workspace ${workspace} without a liveness check`)
+        // FAIL-CLOSED: a fresh registry that cannot be read may already
+        // contain a live daemon for this discovered workspace; spawning
+        // without that liveness check is exactly the duplicate-spawn path.
+        freshReadFailed = true
+        freshError = error
+        deps.warn?.(`vectr-client: cannot refresh daemon registry (${String(error)}); refusing to start discovered workspace ${workspace}`)
       }
       if (fresh !== undefined && (await deps.probe(fresh)).alive) {
         results.push({ workspace, port: fresh.port, status: 'already-running' })
         continue
       }
-      const alternate = await liveInstanceForWorkspace(deps, workspace, { instances: freshInstances, attempted: freshAttempted })
+      const lookup = await liveInstanceForWorkspace(deps, workspace, {
+        instances: freshInstances,
+        attempted: freshAttempted,
+        readFailed: freshReadFailed,
+        error: freshError,
+        fallback: initialInstances,
+      })
+      if (lookup.readFailed) {
+        results.push({
+          workspace,
+          port: null,
+          status: 'failed',
+          error: `cannot refresh daemon registry (${String(lookup.error)}); refusing to spawn without a fresh registry read for ${workspace}`,
+        })
+        continue
+      }
+      const alternate = lookup.instance
       // Same-port live records count too: the primary record's port is not
       // evidence of death once any record for the workspace answers.
       if (alternate !== undefined) {
@@ -2097,41 +2165,75 @@ export interface StartOneResponse {
  * First LIVE registry record for exactly `workspace` among ALL records, not
  * just the hash-keyed primary: a dead/stale primary plus a live record under
  * a foreign key must read as already-running, never as a spawn trigger.
- * Returns `undefined` when the registry is unreadable (warned) or no record
- * answers, so the caller falls through to its existing spawn path.
+ *
+ * Tri-state, fail-closed: `instance` when a record answers, `readFailed`
+ * (with the read error) when the registry could not be read fresh — callers
+ * must then NOT spawn, even when `instance` is absent. When a fresh read
+ * failed but a `fallback` snapshot is supplied, the snapshot records are
+ * still probed (a known-live alternate counts) and only then is the failure
+ * reported.
+ *
+ * Reuse detection is HTTP/workspace authoritative, not pid authoritative:
+ * records are probed with the pid stripped, so a stale/dead pid in the
+ * registry cannot hide a daemon that still answers `/v1/status` for this
+ * workspace (the same criterion as `findLiveLocalInstance`'s post-start probe).
+ * Every record is probed — dedupe is by (host, port, pid), never port
+ * alone — and only valid integer ports are probed.
  */
 async function liveInstanceForWorkspace(
   deps: StartAllDeps,
   workspace: string,
-  preRead?: { readonly instances: InstancesFile | undefined; readonly attempted: boolean },
-): Promise<InstanceEntry | undefined> {
+  preRead?: {
+    readonly instances: InstancesFile | undefined
+    readonly attempted: boolean
+    readonly readFailed?: boolean
+    readonly error?: unknown
+    readonly fallback?: InstancesFile
+  },
+): Promise<{ instance?: InstanceEntry; readFailed?: boolean; error?: unknown }> {
   let instances: InstancesFile | undefined
+  let readFailed = false
+  let readError: unknown
   if (preRead?.attempted) {
-    instances = preRead.instances
+    if (preRead.instances !== undefined) {
+      instances = preRead.instances
+    } else if (preRead.readFailed) {
+      readFailed = true
+      readError = preRead.error
+      instances = preRead.fallback
+    } else {
+      instances = undefined // known-empty (registry file absent)
+    }
   } else {
     try {
       instances = deps.readInstances()
     } catch (error) {
-      deps.warn?.(`vectr-client: cannot read daemon registry for live-instance check of ${workspace} (${String(error)})`)
-      return undefined
+      return { readFailed: true, error }
     }
   }
-  if (instances === undefined) return undefined
+  if (instances === undefined) return readFailed ? { readFailed: true, error: readError } : {}
   const wanted = normalizeWorkspacePath(workspace)
-  const seen = new Set<number>()
+  if (wanted === '') return readFailed ? { readFailed: true, error: readError } : {}
+  const seen = new Set<string>()
   const candidates = Object.values(instances)
-    .filter((record) => typeof record?.workspace === 'string' && typeof record?.port === 'number' && normalizeWorkspacePath(record.workspace) === wanted)
+    .filter((record) => typeof record?.workspace === 'string' && isValidTcpPort(record?.port) && normalizeWorkspacePath(record.workspace) === wanted)
     .sort((a, b) => a.port - b.port)
   for (const record of candidates) {
-    if (seen.has(record.port)) continue
-    seen.add(record.port)
+    const key = `${record.host ?? DEFAULT_HOST}:${record.port}:${record.pid ?? ''}`
+    if (seen.has(key)) continue
+    seen.add(key)
     try {
-      if ((await deps.probe(record)).alive) return record
+      // Strip the pid (delete, not `pid: undefined`, under
+      // exactOptionalPropertyTypes) so the probe is HTTP/workspace
+      // authoritative instead of pid authoritative.
+      const probeRecord: InstanceEntry = { ...record }
+      delete probeRecord.pid
+      if ((await deps.probe(probeRecord)).alive) return { instance: record }
     } catch (error) {
       deps.warn?.(`vectr-client: live-instance probe failed for ${record.workspace}:${record.port} (${String(error)})`)
     }
   }
-  return undefined
+  return readFailed ? { readFailed: true, error: readError } : {}
 }
 
 /**
@@ -2176,15 +2278,21 @@ export async function startDaemonForWorkspace(
   }
 
   try {
-    const existing = resolveInstanceExact(deps.readInstances() ?? {}, workspace)
+    // One registry read feeds both the mode lookup and the live check: a
+    // throwing read propagates to the 500 below instead of spawning blind.
+    const initialInstances = deps.readInstances() ?? {}
+    const existing = resolveInstanceExact(initialInstances, workspace)
     // Check EVERY record for the workspace, not only the hash-keyed primary:
     // a dead primary plus a live alternate record must still be a conflict.
-    const live = await liveInstanceForWorkspace(deps, workspace)
-    if (live !== undefined) {
+    const lookup = await liveInstanceForWorkspace(deps, workspace, { instances: initialInstances, attempted: true })
+    if (lookup.readFailed) {
+      return { status: 500, body: { ok: false, error: `cannot read daemon registry (${String(lookup.error)}); refusing to spawn for ${workspace}` } }
+    }
+    if (lookup.instance !== undefined) {
       // Already running: reported as a conflict, never as a second daemon.
       return {
         status: 409,
-        body: { ok: false, error: `daemon already running for ${workspace}`, port: live.port },
+        body: { ok: false, error: `daemon already running for ${workspace}`, port: lookup.instance.port },
       }
     }
 
@@ -2897,11 +3005,15 @@ export function registerCodebaseRoutes(
       }
       if (req.method === 'POST' && (url.pathname.endsWith('/start') || url.pathname.endsWith('/start-daemon'))) {
         if (isSystemPrimarySlug(normSlug)) {
-          const targetWs = url.searchParams.get('workspace')
-          if (!targetWs) {
-            sendJson(res, 400, { ok: false, error: 'Query parameter "workspace" required to start primary codebase daemon' })
+          const rawWs = url.searchParams.get('workspace')
+          // Trim + require a non-empty ABSOLUTE path: a blank value used to
+          // normalize to '/' and match the root daemon (200), and a relative
+          // value fell through to a blind `vectr start --path`.
+          if (typeof rawWs !== 'string' || rawWs.trim() === '' || !isAbsolute(rawWs.trim())) {
+            sendJson(res, 400, { ok: false, error: 'Query parameter "workspace" must be a non-empty absolute path to start primary codebase daemon' })
             return
           }
+          const targetWs = rawWs.trim()
           // Unified funnel (same as `startLocalDaemon`): re-reads the
           // registry under the local-daemon lock, reuses a live daemon for
           // this workspace instead of spawning a duplicate, gates success

@@ -12,6 +12,7 @@
 
 import { setTimeout as sleep } from 'node:timers/promises'
 import { connect as tcpConnect } from 'node:net'
+import { normalize as normalizePosix } from 'node:path/posix'
 import { DEFAULT_HOST } from './registry'
 import type { InstanceEntry, VectrStatus } from './domain/types'
 
@@ -38,13 +39,50 @@ export type SkipReason =
 
 /**
  * Normalize workspace path by trimming whitespace, normalizing slashes,
- * deduplicating slashes, and removing trailing slashes (preserves '/' for root).
+ * deduplicating slashes, resolving `.` / `..` lexically, and removing trailing
+ * slashes (preserves '/' for root). The ONE normalization used by every module
+ * (probe, index, codebases, workspaces, modes, session-service): an empty or
+ * whitespace-only input is `''` — never `'/'` and never the process cwd — so a
+ * missing workspace can never match the filesystem-root daemon. Relative
+ * inputs stay relative; only lexical `.`/`..` resolution is applied, never a
+ * cwd anchor.
  */
 export function normalizeWorkspacePath(p?: string | null): string {
-  if (!p || typeof p !== 'string') return ''
-  const trimmed = p.trim().replace(/\\/g, '/').replace(/\/+/g, '/')
-  const stripped = trimmed.replace(/\/+$/, '')
-  return stripped === '' ? '/' : stripped
+  if (typeof p !== 'string') return ''
+  const trimmed = p.trim().replace(/\\/g, '/')
+  if (trimmed === '') return ''
+  const normalized = normalizePosix(trimmed)
+  if (normalized === '/') return '/'
+  return normalized.replace(/\/+$/, '')
+}
+
+/** `true` when `port` is a usable TCP port: an integer in 1..65535. */
+export function isValidTcpPort(port: unknown): port is number {
+  return typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535
+}
+
+/**
+ * Shape gate for a `/v1/status` payload: a plain (non-array) object carrying
+ * at least one recognizably-typed VectrStatus field. A bare foreign 200 such
+ * as `{"ok": true}` or `[]` is not a daemon answer, however well-formed its
+ * HTTP status is. `workspace_root` is checked separately by callers that know
+ * the expected workspace; its presence with a non-string type is invalid here.
+ */
+export function isValidVectrStatus(value: unknown): value is VectrStatus {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const v = value as Record<string, unknown>
+  if ('workspace_root' in v && typeof v.workspace_root !== 'string') return false
+  return (
+    typeof v.fully_ready === 'boolean' ||
+    typeof v.reindex_in_progress === 'boolean' ||
+    typeof v.indexed_files === 'number' ||
+    typeof v.total_chunks === 'number' ||
+    typeof v.notes_count === 'number' ||
+    typeof v.last_indexed === 'string' || v.last_indexed === null ||
+    typeof v.embed_model === 'string' ||
+    Array.isArray(v.languages) ||
+    (typeof v.workspace_root === 'string' && v.workspace_root.trim() !== '')
+  )
 }
 
 /**
@@ -200,13 +238,15 @@ export function isPortListening(host: string, port: number, timeoutMs = DEFAULT_
  * @returns the parsed status object, or `undefined` on failure.
  */
 export async function fetchStatus(entry: InstanceEntry, timeoutMs: number): Promise<VectrStatus | undefined> {
+  if (!isValidTcpPort(entry.port)) return undefined
   const host = entry.host ?? DEFAULT_HOST
   const controller = new AbortController()
   const timer = sleep(timeoutMs).then(() => controller.abort())
   try {
     const res = await fetch(`http://${host}:${entry.port}/v1/status`, { signal: controller.signal })
     if (!res.ok) return undefined
-    return await res.json() as VectrStatus
+    const parsed: unknown = await res.json()
+    return isValidVectrStatus(parsed) ? parsed : undefined
   } catch {
     return undefined
   } finally {
@@ -231,6 +271,8 @@ export async function fetchStatus(entry: InstanceEntry, timeoutMs: number): Prom
  * @returns the diagnosis (alive flag + optional reason).
  */
 export async function diagnoseDaemon(entry: InstanceEntry, deps: ProbeDeps): Promise<AliveDiagnosis> {
+  // An out-of-range port can never be a live endpoint; do not probe it.
+  if (!isValidTcpPort(entry.port)) return { alive: false, reason: 'PORT_CLOSED' }
   const host = entry.host ?? DEFAULT_HOST
 
   // Process layer: pid signal is authoritative when present AND numeric (a
@@ -257,6 +299,9 @@ export async function diagnoseDaemon(entry: InstanceEntry, deps: ProbeDeps): Pro
   try {
     const status = await deps.httpProbe(entry, deps.httpTimeoutMs)
     if (status === undefined) return { alive: false, reason: 'HTTP_PROBE_UNREACHABLE' }
+    // Shape gate (injected probes bypass fetchStatus): a foreign 200 with no
+    // VectrStatus field is not a daemon answer.
+    if (!isValidVectrStatus(status)) return { alive: false, reason: 'HTTP_PROBE_UNREACHABLE' }
 
     if (
       isEffectiveWorkspacePath(entry.workspace, host) &&

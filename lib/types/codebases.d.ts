@@ -10,10 +10,11 @@
  *
  * @module dsh-vectr-client/codebases
  */
-import { type ReadinessVerdict } from './probe';
+import { normalizeWorkspacePath, type ReadinessVerdict } from './probe';
 import { type InstanceEntry, type InstancesFile } from './registry';
 import { type PersistedMode } from './modes';
 import type { CodebaseAuth, CodebaseEntry, CodebaseSpec, CodebaseStatus, CodebaseType } from './domain/types';
+export { normalizeWorkspacePath };
 export type { CodebaseAuth, CodebaseEntry, CodebaseSpec, CodebaseStatus, CodebaseType, };
 /** TCP connect budget for the `isPortListening` liveness check of the FORWARDED
  * local port (ms) — used by `ensureTunnelUp` purely to decide
@@ -220,16 +221,6 @@ export declare function createCodebase(deps: CodebaseDeps, metaPath: string, spe
  * @param workspace - absolute workspace path the remote daemon serves.
  */
 /**
- * Normalize a workspace path: trim whitespace, convert backslashes, collapse
- * duplicate slashes, and strip trailing slashes (preserves '/' for root).
- * This is the single normalization used inside this module — including
- * {@link instancesForWorkspace} — so a registry record stored as
- * `/ws//demo/` and a daemon directory requested as ` /ws/demo ` match.
- * (The fuller probe-layer normalizer in `probe.ts` agrees on every input
- * except the empty string, which this module's callers treat as root.)
- */
-export declare function normalizeWorkspacePath(p: string): string;
-/**
  * Probe whether a remote vectr daemon is alive on loopback port `port`.
  * Returns true if the daemon responds on /v1/status, false if dead/stale or unreachable.
  */
@@ -397,6 +388,12 @@ export type DaemonReadinessProbe = (target: {
  * workspace may carry a dead primary record plus a live record under a
  * foreign key, and checking only the primary is how a second daemon got
  * spawned over a live one.
+ *
+ * Dedupe is by (host, port, pid) — never by port alone: a dead record and a
+ * live record for the same workspace on the SAME port (stale pid 111 in
+ * front of live pid 222) are distinct candidates, and port-only dedupe
+ * skipped the live one and spawned a duplicate. Invalid ports are dropped
+ * before any probe, and an empty workspace matches nothing.
  */
 export declare function instancesForWorkspace(instances: InstancesFile, workspace: string): InstanceEntry[];
 /**
@@ -407,13 +404,24 @@ export declare function instancesForWorkspace(instances: InstancesFile, workspac
  * counts as dead for that record (the probe is the liveness authority; a
  * hang must not block the spawn decision forever).
  *
+ * When `fallback` (the metadata `entry.localPort`) is supplied it is probed
+ * too, after the registry records: a live daemon whose record was pruned or
+ * overwritten must not be duplicated just because the registry is empty.
+ * The probe is workspace-validating (production `daemonAliveProbe` checks
+ * `/v1/status` `workspace_root`), so a foreign daemon on that port does not
+ * count. The fallback is skipped when a registry record on the same
+ * host:port was already probed.
+ *
  * FAIL-CLOSED on a registry READ error: a throwing `readInstances` (corrupt /
  * unreadable `instances.json`) propagates instead of returning `undefined`,
  * because "cannot see the registry" is not evidence that no daemon runs.
  * Spawning on that basis is exactly how the duplicate-daemon incident
  * happened, so the caller must surface the error and spawn nothing.
  */
-export declare function findLiveLocalInstance(deps: CodebaseDeps, workspace: string): Promise<InstanceEntry | undefined>;
+export declare function findLiveLocalInstance(deps: CodebaseDeps, workspace: string, fallback?: {
+    readonly host?: string | undefined;
+    readonly port?: number | undefined;
+}): Promise<InstanceEntry | undefined>;
 /**
  * Verdict of one local-daemon startup heal.
  * - `alive`       — a daemon already answered; nothing was spawned.

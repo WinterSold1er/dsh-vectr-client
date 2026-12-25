@@ -223,7 +223,7 @@ describe('POST /api/vectr/daemons/start-all', () => {
     expect(result.results).toEqual([{ workspace: ws, port: 5301, status: 'already-running' }])
   })
 
-  it('falls back to the snapshot record when the pre-probe registry refresh throws', async () => {
+  it('fails closed when the pre-probe registry refresh throws (no blind spawn on a snapshot)', async () => {
     const stale = instances([{ workspace: '/ws/refresh-throws', port: 5101, pid: 111 } as InstanceEntry])
     const fresh = instances([{ workspace: '/ws/refresh-throws', port: 5201, pid: 222 } as InstanceEntry])
     let reads = 0
@@ -235,12 +235,22 @@ describe('POST /api/vectr/daemons/start-all', () => {
       probe: e => ({ alive: e.port === 5201, reason: 'PROCESS_DEAD_ESRCH' }),
     })
     const result = await startAllDaemons(deps, {})
-    expect(starts).toHaveLength(1)
-    expect(warns).toEqual([expect.stringContaining('cannot refresh daemon registry')])
-    expect(result.results).toEqual([{ workspace: '/ws/refresh-throws', port: 5201, status: 'started' }])
+    // The fresh registry may hold a live daemon the snapshot cannot see:
+    // spawning on the snapshot alone is the duplicate-spawn defect. A
+    // known-live snapshot record would still count; this snapshot is dead.
+    expect(starts).toHaveLength(0)
+    expect(result.failed).toBe(1)
+    expect(result.results[0]).toMatchObject({
+      workspace: '/ws/refresh-throws',
+      port: null,
+      status: 'failed',
+    })
+    expect(result.results[0]?.error).toMatch(/cannot refresh daemon registry/)
+    expect(result.results[0]?.error).toMatch(/refusing to spawn/)
+    expect(warns.some(w => w.includes('cannot refresh daemon registry'))).toBe(true)
   })
 
-  it('proceeds to start a discovered-only workspace when its fresh registry read throws', async () => {
+  it('fails closed for a discovered-only workspace when its fresh registry read throws', async () => {
     const ws = realDir('extras-refresh-throws')
     const fresh = instances([{ workspace: ws, port: 5301, pid: 333 } as InstanceEntry])
     let reads = 0
@@ -253,9 +263,12 @@ describe('POST /api/vectr/daemons/start-all', () => {
       discover: () => [{ workspace: ws }],
     })
     const result = await startAllDaemons(deps, {})
-    expect(starts).toHaveLength(1)
-    expect(warns).toEqual([expect.stringContaining('cannot refresh daemon registry')])
-    expect(result.results).toEqual([{ workspace: ws, port: 5301, status: 'started' }])
+    expect(starts).toHaveLength(0)
+    expect(result.failed).toBe(1)
+    expect(result.results[0]).toMatchObject({ workspace: ws, port: null, status: 'failed' })
+    expect(result.results[0]?.error).toMatch(/cannot refresh daemon registry/)
+    expect(result.results[0]?.error).toMatch(/refusing to spawn/)
+    expect(warns.some(w => w.includes('cannot refresh daemon registry'))).toBe(true)
   })
 
   it('empty (or missing) registry reports zero of everything', async () => {

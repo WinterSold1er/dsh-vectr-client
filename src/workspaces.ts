@@ -23,17 +23,23 @@
 
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { readInstancesFile, type InstanceEntry, type InstancesFile } from './registry'
-import { normalizeMode, normalizePath } from './domain/rules'
-import { DEFAULT_TCP_TIMEOUT_MS, diagnoseDaemon, evaluateDegradation, fetchStatus, type SkipReason, type VectrStatus } from './probe'
+import { normalizeMode } from './domain/rules'
+import { DEFAULT_TCP_TIMEOUT_MS, diagnoseDaemon, evaluateDegradation, fetchStatus, normalizeWorkspacePath, type SkipReason, type VectrStatus } from './probe'
 import { DEFAULT_CODEBASES_FILE, loadCodebases } from './codebases'
 
 // Re-exported so existing importers (and tests) keep resolving VectrStatus
 // from this module without a Cordis/config dependency on the probe layer.
 export type { VectrStatus }
+
+// Single workspace-path normalization (probe.ts): lexical `./`/`..`,
+// empty -> '' — never the process cwd, which the old resolve()-based
+// version produced for relative/empty inputs and broke dedupe against
+// the probe/codebases spellings.
+export { normalizeWorkspacePath }
 
 /** Default per-status request budget before a daemon is treated as unresponsive. */
 export const DEFAULT_STATUS_TIMEOUT_MS = 3000
@@ -51,17 +57,6 @@ export interface DiscoveredWorkspace {
   workspace: string
   /** Display title from DSH's workspace registry; absent when it has none. */
   title?: string
-}
-
-/**
- * Dedupe key for a workspace path: absolute, trailing separators dropped.
- *
- * The two discovery sources spell the same directory differently (`/a/b`,
- * `/a/b/`, `/a/./b`); without one canonical spelling the union would list a
- * workspace twice.
- */
-export function normalizeWorkspacePath(workspace: string): string {
-  return normalizePath(resolve(workspace))
 }
 
 /**
