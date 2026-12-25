@@ -10,7 +10,8 @@
  *
  * @module dsh-vectr-client/codebases
  */
-import { type InstancesFile } from './registry';
+import { type ReadinessVerdict } from './probe';
+import { type InstanceEntry, type InstancesFile } from './registry';
 import { type PersistedMode } from './modes';
 import type { CodebaseAuth, CodebaseEntry, CodebaseSpec, CodebaseStatus, CodebaseType } from './domain/types';
 export type { CodebaseAuth, CodebaseEntry, CodebaseSpec, CodebaseStatus, CodebaseType, };
@@ -98,6 +99,33 @@ export interface CodebaseDeps {
     postStartProbe?: DaemonAliveProbe;
     /** Attempts for the post-start probe (default 3, 50ms apart). */
     postStartProbeAttempts?: number;
+    /** Delay between post-start probe attempts in ms (default 50). */
+    postStartProbeDelayMs?: number;
+    /**
+     * Readiness probe for a freshly spawned daemon: returns the parsed
+     * `/v1/status` payload, or `undefined` when unreachable. When supplied it
+     * takes precedence over {@link CodebaseDeps.postStartProbe} for the
+     * post-spawn gate. The gate only requires an answer: a daemon answering
+     * during phase-2 warmup (`fully_ready === false`, `starting`) is a
+     * successful spawn and is persisted as `up` immediately; only an
+     * unreachable daemon (no answer after the bounded retries) fails.
+     * Absent (unit fakes) preserves the boolean-probe behaviour.
+     */
+    postStartReadinessProbe?: DaemonReadinessProbe;
+    /**
+     * Fresh daemon-registry view (`~/.vectr/instances.json`) for the pre-spawn
+     * reuse check in {@link startLocalDaemonCore}: every record whose stored
+     * `workspace` matches the daemon directory (after path normalization) is
+     * probed before any spawn, so a live daemon on a port the metadata does
+     * not record is reused instead of duplicated. If this throws (corrupt /
+     * unreadable registry) the start is FAIL-CLOSED: {@link findLiveLocalInstance}
+     * propagates the error and no spawn happens — an unreadable registry is
+     * not proof that no daemon is running, and spawning blind is how a
+     * second daemon got orphaned. Returning `undefined` (no registry file)
+     * is the only "nothing registered" signal. Absent (unit fakes)
+     * preserves the legacy spawn behaviour.
+     */
+    readInstances?: () => InstancesFile | undefined;
 }
 /** Validation regex for a slug (also used to derive `serverName`). */
 export declare const SLUG_PATTERN: RegExp;
@@ -191,7 +219,15 @@ export declare function createCodebase(deps: CodebaseDeps, metaPath: string, spe
  * @param host - `user@host` remote target.
  * @param workspace - absolute workspace path the remote daemon serves.
  */
-/** Normalize a workspace path by trimming whitespace and trailing slashes (preserves '/' for root). */
+/**
+ * Normalize a workspace path: trim whitespace, convert backslashes, collapse
+ * duplicate slashes, and strip trailing slashes (preserves '/' for root).
+ * This is the single normalization used inside this module — including
+ * {@link instancesForWorkspace} — so a registry record stored as
+ * `/ws//demo/` and a daemon directory requested as ` /ws/demo ` match.
+ * (The fuller probe-layer normalizer in `probe.ts` agrees on every input
+ * except the empty string, which this module's callers treat as root.)
+ */
 export declare function normalizeWorkspacePath(p: string): string;
 /**
  * Probe whether a remote vectr daemon is alive on loopback port `port`.
@@ -327,6 +363,15 @@ export interface LocalDaemonStartOutcome {
     portChanged: boolean;
     /** The recorded port before the restart; `undefined` when none was recorded. */
     previousPort: number | undefined;
+    /** `true` when an already-live daemon for the workspace was reused and nothing was spawned. */
+    reused?: boolean;
+    /**
+     * Readiness verdict observed by the post-spawn gate when a readiness probe
+     * was wired: `'ready'` (fully_ready) or `'starting'` (answering during
+     * phase-2 warmup — a successful spawn, persisted `up` immediately).
+     * Absent on the reuse path and when no readiness probe is wired.
+     */
+    readiness?: ReadinessVerdict;
 }
 /**
  * Probe seam for {@link healLocalCodebase}: `true` when a daemon already answers
@@ -338,6 +383,37 @@ export type DaemonAliveProbe = (target: {
     port: number;
     workspace?: string;
 }) => Promise<boolean>;
+/** Readiness seam for a freshly spawned daemon: parsed `/v1/status`, or `undefined` when unreachable. */
+export type DaemonReadinessProbe = (target: {
+    host: string;
+    port: number;
+    workspace?: string;
+}) => Promise<import('./domain/types').VectrStatus | undefined>;
+/**
+ * Every registry record serving exactly `workspace`, compared after
+ * {@link normalizeWorkspacePath} (whitespace / duplicate-slash / trailing-
+ * slash / backslash tolerant), deduplicated by port and sorted by port
+ * ascending for determinism. The hash-keyed primary is not privileged: a
+ * workspace may carry a dead primary record plus a live record under a
+ * foreign key, and checking only the primary is how a second daemon got
+ * spawned over a live one.
+ */
+export declare function instancesForWorkspace(instances: InstancesFile, workspace: string): InstanceEntry[];
+/**
+ * First LIVE registry record for `workspace`, probed with the injected
+ * `postStartProbe`. Returns `undefined` when no registry/probe seam is wired,
+ * the registry file is absent (`readInstances` returned `undefined`), or no
+ * record answers — callers then fall through to a spawn. A throwing probe
+ * counts as dead for that record (the probe is the liveness authority; a
+ * hang must not block the spawn decision forever).
+ *
+ * FAIL-CLOSED on a registry READ error: a throwing `readInstances` (corrupt /
+ * unreadable `instances.json`) propagates instead of returning `undefined`,
+ * because "cannot see the registry" is not evidence that no daemon runs.
+ * Spawning on that basis is exactly how the duplicate-daemon incident
+ * happened, so the caller must surface the error and spawn nothing.
+ */
+export declare function findLiveLocalInstance(deps: CodebaseDeps, workspace: string): Promise<InstanceEntry | undefined>;
 /**
  * Verdict of one local-daemon startup heal.
  * - `alive`       — a daemon already answered; nothing was spawned.

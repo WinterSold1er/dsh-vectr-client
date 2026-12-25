@@ -17,8 +17,8 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
-import { isPortListening } from './probe'
-import { DEFAULT_HOST, WORKSPACE_KEY_LENGTH, resolveInstance, type InstancesFile } from './registry'
+import { evaluateReadiness, isPortListening, type ReadinessVerdict } from './probe'
+import { DEFAULT_HOST, WORKSPACE_KEY_LENGTH, resolveInstance, type InstanceEntry, type InstancesFile } from './registry'
 import { isReservedPrimarySlug, isSystemPrimarySlug } from './domain'
 import { modeStartFlags, type PersistedMode } from './modes'
 import type {
@@ -132,6 +132,33 @@ export interface CodebaseDeps {
   postStartProbe?: DaemonAliveProbe
   /** Attempts for the post-start probe (default 3, 50ms apart). */
   postStartProbeAttempts?: number
+  /** Delay between post-start probe attempts in ms (default 50). */
+  postStartProbeDelayMs?: number
+  /**
+   * Readiness probe for a freshly spawned daemon: returns the parsed
+   * `/v1/status` payload, or `undefined` when unreachable. When supplied it
+   * takes precedence over {@link CodebaseDeps.postStartProbe} for the
+   * post-spawn gate. The gate only requires an answer: a daemon answering
+   * during phase-2 warmup (`fully_ready === false`, `starting`) is a
+   * successful spawn and is persisted as `up` immediately; only an
+   * unreachable daemon (no answer after the bounded retries) fails.
+   * Absent (unit fakes) preserves the boolean-probe behaviour.
+   */
+  postStartReadinessProbe?: DaemonReadinessProbe
+  /**
+   * Fresh daemon-registry view (`~/.vectr/instances.json`) for the pre-spawn
+   * reuse check in {@link startLocalDaemonCore}: every record whose stored
+   * `workspace` matches the daemon directory (after path normalization) is
+   * probed before any spawn, so a live daemon on a port the metadata does
+   * not record is reused instead of duplicated. If this throws (corrupt /
+   * unreadable registry) the start is FAIL-CLOSED: {@link findLiveLocalInstance}
+   * propagates the error and no spawn happens — an unreadable registry is
+   * not proof that no daemon is running, and spawning blind is how a
+   * second daemon got orphaned. Returning `undefined` (no registry file)
+   * is the only "nothing registered" signal. Absent (unit fakes)
+   * preserves the legacy spawn behaviour.
+   */
+  readInstances?: () => InstancesFile | undefined
 }
 
 /** Validation regex for a slug (also used to derive `serverName`). */
@@ -467,47 +494,32 @@ async function createCodebaseCore(
   const serverName = deriveServerName(workspace, spec.slug)
 
   if (spec.type === 'local') {
-    // A brand-new codebase has no mode record yet, so this normally emits no
-    // flag (unchanged behaviour). It does honor one when it exists: re-creating
-    // an entry for a directory the user already downgraded must not bring it
-    // back as a full index.
-    // `lookupMode` normalizes the key itself (same rules as the mode store writes
-    // them), so the daemon directory is passed through untouched.
-    const flags = modeStartFlags(deps.modeLookup?.(daemonDirectoryOf({ workspace, path: spec.path }) ?? spec.path))
-    const handle = deps.spawnRunner('vectr', ['start', '--path', spec.path, ...flags, '--json'])
-    const result = await handle.promise
-    if (result.code !== 0) {
-      takenServerNames.delete(serverName)
-      throw new Error(`vectr start failed (exit ${result.code}): ${result.stderr}`)
-    }
-    let parsed: VectrStartResult
-    try {
-      parsed = JSON.parse(result.stdout) as VectrStartResult
-    } catch (error) {
-      takenServerNames.delete(serverName)
-      throw new Error(`vectr start returned non-JSON stdout: ${String(error)}`)
-    }
-    if (parsed.status === 'failed') {
-      takenServerNames.delete(serverName)
-      throw new Error(`vectr start reported failed status: ${result.stderr}`)
-    }
-    if (typeof parsed.port !== 'number') {
-      takenServerNames.delete(serverName)
-      throw new Error('vectr start did not report a port')
-    }
-    const entry: CodebaseEntry = {
+    // Unified spawn funnel: `startLocalDaemonCore` re-reads the daemon
+    // registry under the local-daemon lock, reuses a live daemon for this
+    // directory instead of spawning a duplicate, gates `status: 'up'` on a
+    // post-start answer, and persists `localPort`. Creating directly with
+    // `deps.spawnRunner` bypassed all three guards and recorded `up` on a
+    // bare JSON port. The provisional entry carries no port yet; the funnel
+    // writes the authoritative one. Mode flags come from the funnel's own
+    // `modeLookup` (daemon directory), as in every other start path.
+    const provisional: CodebaseEntry = {
       id: spec.slug,
       slug: spec.slug,
       type: 'local',
       path: spec.path,
       workspace,
       serverName,
-      localPort: parsed.port,
-      status: 'up',
+      status: 'down',
     }
-    takenServerNames.add(serverName)
-    persist(metaPath, entry)
-    return entry
+    try {
+      const outcome = await startLocalDaemonCore(deps, provisional, { persistMetaPath: metaPath })
+      takenServerNames.add(serverName)
+      const written = loadCodebases(metaPath).find(e => e.slug === spec.slug)
+      return written ?? { ...provisional, localPort: outcome.port, status: 'up' as const }
+    } catch (error) {
+      takenServerNames.delete(serverName)
+      throw error
+    }
   }
 
   // remote
@@ -730,11 +742,20 @@ function tunnelPidFrom(stdout: string): number | undefined {
  * @param host - `user@host` remote target.
  * @param workspace - absolute workspace path the remote daemon serves.
  */
-/** Normalize a workspace path by trimming whitespace and trailing slashes (preserves '/' for root). */
+/**
+ * Normalize a workspace path: trim whitespace, convert backslashes, collapse
+ * duplicate slashes, and strip trailing slashes (preserves '/' for root).
+ * This is the single normalization used inside this module — including
+ * {@link instancesForWorkspace} — so a registry record stored as
+ * `/ws//demo/` and a daemon directory requested as ` /ws/demo ` match.
+ * (The fuller probe-layer normalizer in `probe.ts` agrees on every input
+ * except the empty string, which this module's callers treat as root.)
+ */
 export function normalizeWorkspacePath(p: string): string {
   if (typeof p !== 'string') return ''
-  const trimmed = p.trim().replace(/\/+$/, '')
-  return trimmed === '' ? '/' : trimmed
+  const trimmed = p.trim().replace(/\\/g, '/').replace(/\/+/g, '/')
+  const stripped = trimmed.replace(/\/+$/, '')
+  return stripped === '' ? '/' : stripped
 }
 
 /**
@@ -1137,6 +1158,15 @@ export interface LocalDaemonStartOutcome {
   portChanged: boolean
   /** The recorded port before the restart; `undefined` when none was recorded. */
   previousPort: number | undefined
+  /** `true` when an already-live daemon for the workspace was reused and nothing was spawned. */
+  reused?: boolean
+  /**
+   * Readiness verdict observed by the post-spawn gate when a readiness probe
+   * was wired: `'ready'` (fully_ready) or `'starting'` (answering during
+   * phase-2 warmup — a successful spawn, persisted `up` immediately).
+   * Absent on the reuse path and when no readiness probe is wired.
+   */
+  readiness?: ReadinessVerdict
 }
 
 /**
@@ -1145,6 +1175,68 @@ export interface LocalDaemonStartOutcome {
  * real socket (NFR3).
  */
 export type DaemonAliveProbe = (target: { host: string; port: number; workspace?: string }) => Promise<boolean>
+
+/** Readiness seam for a freshly spawned daemon: parsed `/v1/status`, or `undefined` when unreachable. */
+export type DaemonReadinessProbe = (target: { host: string; port: number; workspace?: string }) => Promise<import('./domain/types').VectrStatus | undefined>
+
+/**
+ * Every registry record serving exactly `workspace`, compared after
+ * {@link normalizeWorkspacePath} (whitespace / duplicate-slash / trailing-
+ * slash / backslash tolerant), deduplicated by port and sorted by port
+ * ascending for determinism. The hash-keyed primary is not privileged: a
+ * workspace may carry a dead primary record plus a live record under a
+ * foreign key, and checking only the primary is how a second daemon got
+ * spawned over a live one.
+ */
+export function instancesForWorkspace(instances: InstancesFile, workspace: string): InstanceEntry[] {
+  const wanted = normalizeWorkspacePath(workspace)
+  const seen = new Set<number>()
+  const out: InstanceEntry[] = []
+  for (const record of Object.values(instances)) {
+    if (typeof record?.workspace !== 'string' || typeof record?.port !== 'number') continue
+    if (normalizeWorkspacePath(record.workspace) !== wanted || seen.has(record.port)) continue
+    seen.add(record.port)
+    out.push(record)
+  }
+  return out.sort((a, b) => a.port - b.port)
+}
+
+/**
+ * First LIVE registry record for `workspace`, probed with the injected
+ * `postStartProbe`. Returns `undefined` when no registry/probe seam is wired,
+ * the registry file is absent (`readInstances` returned `undefined`), or no
+ * record answers — callers then fall through to a spawn. A throwing probe
+ * counts as dead for that record (the probe is the liveness authority; a
+ * hang must not block the spawn decision forever).
+ *
+ * FAIL-CLOSED on a registry READ error: a throwing `readInstances` (corrupt /
+ * unreadable `instances.json`) propagates instead of returning `undefined`,
+ * because "cannot see the registry" is not evidence that no daemon runs.
+ * Spawning on that basis is exactly how the duplicate-daemon incident
+ * happened, so the caller must surface the error and spawn nothing.
+ */
+export async function findLiveLocalInstance(deps: CodebaseDeps, workspace: string): Promise<InstanceEntry | undefined> {
+  if (deps.readInstances === undefined) return undefined
+  let instances: InstancesFile | undefined
+  try {
+    instances = deps.readInstances()
+  } catch (error) {
+    throw new Error(
+      `vectr-client: cannot read daemon registry for pre-spawn reuse check of ${workspace}: ${String(error)}`,
+      { cause: error },
+    )
+  }
+  if (instances === undefined) return undefined
+  if (deps.postStartProbe === undefined) return undefined
+  for (const record of instancesForWorkspace(instances, workspace)) {
+    try {
+      if (await deps.postStartProbe({ host: record.host ?? DEFAULT_HOST, port: record.port, workspace: record.workspace })) return record
+    } catch (error) {
+      deps.warn?.(`vectr-client: pre-spawn probe failed for ${record.host ?? DEFAULT_HOST}:${record.port} (${workspace}): ${String(error)}`)
+    }
+  }
+  return undefined
+}
 
 /**
  * Verdict of one local-daemon startup heal.
@@ -1271,7 +1363,13 @@ export async function healLocalCodebase(
     if (typeof workspace === 'string' && typeof target.localPort === 'number' && (await probe({ host, port: target.localPort, workspace }))) {
       return reconciled ? 'reconciled' : 'alive'
     }
-    await startLocalDaemon(deps, metaPath, target)
+    // `startLocalDaemon` re-checks the registry under the lock and reuses a
+    // live daemon on any port for this directory; a reuse is a heal, not a start.
+    const outcome = await startLocalDaemon(deps, metaPath, target)
+    // A reuse that rewrote `localPort` to the live daemon's port IS a
+    // reconciliation (metadata changed), even when the registry-truth step
+    // above did not itself rewrite anything.
+    if (outcome.reused) return reconciled || outcome.portChanged ? 'reconciled' : 'alive'
     return 'started'
   })
 }
@@ -1346,6 +1444,31 @@ async function startLocalDaemonCore(
   }
 
   return withLocalDaemonLock(async () => {
+    // Pre-spawn reuse check, INSIDE the lock and against a fresh registry read:
+    // every caller (heal, startup sweep, manual start) used to probe at most
+    // the recorded port / the hash-keyed record, so a live daemon on any other
+    // port — or a caller that skipped probing — spawned a second daemon for
+    // the same workspace, which then overwrote the hash-keyed registry entry
+    // and orphaned the first. Re-reading here (not trusting a caller's stale
+    // snapshot) also closes the queue race: a second call queued behind an
+    // in-flight start sees the record the first start just wrote.
+    const live = await findLiveLocalInstance(deps, entry.path)
+    if (live !== undefined) {
+      const previousPort = entry.localPort
+      const portChanged = previousPort !== undefined && previousPort !== live.port
+      if (portChanged) {
+        deps.warn?.(
+          `vectr-client: codebase ${entry.slug} reusing live daemon on port ${live.port} (metadata recorded ${previousPort ?? 'unset'}); ` +
+          'sessions bound to the old port must open a new session to pick the new endpoint up',
+        )
+      }
+      if (opts.persistMetaPath !== undefined && (portChanged || entry.status !== 'up' || entry.error !== undefined)) {
+        const next: CodebaseEntry = { ...entry, localPort: live.port, status: 'up' }
+        delete next.error
+        persist(opts.persistMetaPath, next)
+      }
+      return { slug: entry.slug, port: live.port, portChanged, previousPort, reused: true }
+    }
     // The mode key is the DAEMON DIRECTORY (`path || workspace`), the same key
     // the registry sweep and the mode store use. No record -> no flag ->
     // `vectr start`'s own `full` default, i.e. unchanged behaviour.
@@ -1380,18 +1503,50 @@ async function startLocalDaemonCore(
     // prove the daemon answers (the spawn may have returned while the
     // daemon hung on HTTP — the exact bilibili-tv failure). On failure,
     // throw with the child's stderr and the probe cause and write nothing.
-    if (deps.postStartProbe) {
-      const attempts = deps.postStartProbeAttempts ?? 3
+    // The gate blocks ONLY on unreachability: the first `/v1/status` answer —
+    // `ready`, `starting` (phase-2 warmup, `fully_ready === false` for the
+    // ~6.5s the index builds), or `unknown` — proves the daemon is up and is
+    // persisted as `up` immediately, so a cold start is never misjudged and
+    // the next heal reuses the warming daemon via the pre-spawn check.
+    // Gating on `fully_ready` here would throw on every cold start, skip
+    // the metadata write, and leave the next start to respawn blind.
+    const probeAttempts = deps.postStartProbeAttempts ?? 3
+    const probeDelayMs = deps.postStartProbeDelayMs ?? 50
+    let observedReadiness: ReadinessVerdict | undefined
+    if (deps.postStartReadinessProbe) {
+      let lastError: unknown
+      let answered = false
+      for (let attempt = 1; attempt <= probeAttempts; attempt += 1) {
+        try {
+          const status = await deps.postStartReadinessProbe({ host: DEFAULT_HOST, port: parsed.port, workspace: entry.path })
+          if (status !== undefined) {
+            observedReadiness = evaluateReadiness(status)
+            answered = true
+            break
+          }
+        } catch (error) {
+          lastError = error
+        }
+        if (attempt < probeAttempts) await sleep(probeDelayMs)
+      }
+      if (!answered) {
+        const cause = lastError !== undefined ? `: ${String(lastError)}` : ''
+        throw new Error(
+          `vectr start for ${entry.slug} reported port ${parsed.port} but daemon not ready after ${probeAttempts} attempts (last: unreachable)${cause}`
+          + (result.stderr ? `: ${result.stderr}` : ''),
+        )
+      }
+    } else if (deps.postStartProbe) {
       let lastError: unknown
       let alive = false
-      for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      for (let attempt = 1; attempt <= probeAttempts; attempt += 1) {
         try {
           alive = await deps.postStartProbe({ host: DEFAULT_HOST, port: parsed.port, workspace: entry.path })
         } catch (error) {
           lastError = error
         }
         if (alive) break
-        if (attempt < attempts) await sleep(50)
+        if (attempt < probeAttempts) await sleep(probeDelayMs)
       }
       if (!alive) {
         const cause = lastError !== undefined ? `: ${String(lastError)}` : ''
@@ -1417,7 +1572,7 @@ async function startLocalDaemonCore(
       persist(opts.persistMetaPath, next)
     }
 
-    return { slug: entry.slug, port: parsed.port, portChanged, previousPort }
+    return { slug: entry.slug, port: parsed.port, portChanged, previousPort, ...(observedReadiness !== undefined ? { readiness: observedReadiness } : {}) }
   })
 }
 

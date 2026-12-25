@@ -56,6 +56,22 @@ export interface DegradationVerdict {
  *    itself is pathological even though it returned.
  */
 export declare function evaluateDegradation(status: VectrStatus): DegradationVerdict;
+/** Readiness verdict from a live `/v1/status` payload (distinct from liveness). */
+export type ReadinessVerdict = 'ready' | 'starting' | 'unknown';
+/**
+ * Classify a live daemon's readiness from the real `/v1/status` fields.
+ * `fully_ready === true` is `ready`. Any `fully_ready === false` answer is
+ * `starting`, never a failure verdict: a daemon answering `/v1/status` has
+ * passed its HTTP layer, and phase-2 warmup (measured ~6.5s, during which
+ * `fully_ready` stays false while `reindex_in_progress` is still false before
+ * the index lock is taken) is indistinguishable from a stalled daemon in a
+ * single snapshot — so a spawn gate must treat every answer as "started",
+ * and only a total absence of an answer as dead. `reindex_in_progress`
+ * therefore does not gate spawn success either. A daemon that omits
+ * `fully_ready` reports `unknown` — legacy payloads must not be judged
+ * not-ready on a field they do not carry.
+ */
+export declare function evaluateReadiness(status: VectrStatus): ReadinessVerdict;
 /** Result of the combined liveness diagnosis. */
 export interface AliveDiagnosis {
     /** `true` only when the process layer AND the HTTP layer both pass. */

@@ -23,7 +23,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { SystemPrompt } from '@deepseek-ai/dsh-system-prompt';
 import { type ConnectionHandle, type ConnectionOutcome, type ReconnectConfig } from '@deepseek-ai/dsh-mcp-client/src/connection.ts';
 import { type DiscoveredWorkspace } from './workspaces';
-import { type CodebaseDeps, type CodebaseEntry, type CredentialStore, type DaemonAliveProbe, type SpawnRunner, type SshRunner } from './codebases';
+import { type CodebaseDeps, type CodebaseEntry, type CredentialStore, type DaemonAliveProbe, type DaemonReadinessProbe, type SpawnRunner, type SshRunner } from './codebases';
 import { type InstancesFile } from './registry';
 import { type AliveDiagnosis } from './probe';
 import type { InstanceEntry, StartResult, VectrStartOptions } from './domain';
@@ -184,6 +184,17 @@ export declare function startupHealEligible(entry: Pick<CodebaseEntry, 'status'>
  * @returns the injected {@link DaemonAliveProbe}.
  */
 export declare function daemonAliveProbe(ctx: Context, config: Pick<Required<Config>, 'daemonHttpTimeoutMs' | 'daemonTcpTimeoutMs'>): DaemonAliveProbe;
+/**
+ * Readiness probe handed to {@link startLocalDaemonCore}'s post-spawn gate:
+ * returns the daemon's real `/v1/status` payload, or `undefined` when the
+ * endpoint does not answer or answers for a different workspace. The caller
+ * classifies it with `evaluateReadiness`: ANY answer — including
+ * `starting` during phase-2 warmup (`fully_ready === false`) — counts as a
+ * successful spawn; only no answer after the bounded retries fails. This
+ * is what makes a cold start persist `up` immediately instead of being
+ * thrown away as "not ready" and respawned.
+ */
+export declare function daemonReadinessProbe(ctx: Context, config: Pick<Required<Config>, 'daemonHttpTimeoutMs'>): DaemonReadinessProbe;
 export declare const Config: z<Config>;
 /**
  * System-prompt section contributed to each agent when its vectr daemon is
@@ -584,6 +595,10 @@ export declare function buildCodebaseDeps(ctx: Context, secretsPath: string, mod
     spawnKillGraceMs?: number;
     /** Post-start probe wired into `CodebaseDeps.postStartProbe`. */
     postStartProbe?: DaemonAliveProbe;
+    /** Post-start readiness probe wired into `CodebaseDeps.postStartReadinessProbe`. */
+    postStartReadinessProbe?: DaemonReadinessProbe;
+    /** `instances.json` path for the pre-spawn reuse check (`CodebaseDeps.readInstances`). */
+    instancesPath?: string;
 }): {
     spawnRunner: SpawnRunner;
     sshRunner: SshRunner;
@@ -591,6 +606,8 @@ export declare function buildCodebaseDeps(ctx: Context, secretsPath: string, mod
     warn: (message: string) => void;
     modeLookup?: (dir: string) => PersistedMode | undefined;
     postStartProbe?: DaemonAliveProbe;
+    postStartReadinessProbe?: DaemonReadinessProbe;
+    readInstances?: () => InstancesFile | undefined;
 };
 /**
  * Extract the codebase slug from a request pathname. Strips the codebase route
