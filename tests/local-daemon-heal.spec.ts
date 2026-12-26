@@ -14,7 +14,7 @@
  *  - A daemon that still answers is NEVER restarted (that would steal the port
  *    from the sessions currently using it).
  */
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -123,7 +123,13 @@ let metaPath: string
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'vectr-local-heal-'))
   metaPath = join(dir, 'codebases.json')
+  mkdirSync(join(dir, 'demo'), { recursive: true })
 })
+
+/** A `localEntry` whose served directory really exists on disk (heal stats it). */
+function realLocalEntry(overrides: Partial<CodebaseEntry> = {}): CodebaseEntry {
+  return localEntry({ path: join(dir, 'demo'), workspace: join(dir, 'demo'), ...overrides })
+}
 
 afterEach(async () => {
   await rm(dir, { recursive: true, force: true })
@@ -182,14 +188,15 @@ describe('startLocalDaemon — port stability is the contract', () => {
     await expect(startLocalDaemon(deps, metaPath, localEntry())).rejects.toThrow(/killed \(SIGTERM\)/)
   })
 
-  it('throws with stderr on a non-zero exit and leaves the metadata untouched', async () => {
+  it('throws with stderr on a non-zero exit and persists status:error', async () => {
     saveCodebases(metaPath, [localEntry({ status: 'down' })])
     const { deps } = makeDeps([{ code: 2, stderr: 'vectr: boom' }])
 
     await expect(startLocalDaemon(deps, metaPath, localEntry({ status: 'down' })))
       .rejects.toThrow(/exit 2.*vectr: boom/s)
-    const [unchanged] = loadCodebases(metaPath)
-    expect(unchanged?.status).toBe('down')
+    const [written] = loadCodebases(metaPath)
+    expect(written?.status).toBe('error')
+    expect(written?.error).toContain('vectr: boom')
   })
 
   it('throws when vectr reports failed status', async () => {
@@ -222,24 +229,36 @@ describe('startLocalDaemon — port stability is the contract', () => {
     expect(loadCodebases(metaPath)[0]?.status).toBe('up')
   })
 
-  it('throws with stderr/cause and does NOT write up when post-start probe fails', async () => {
+  it('throws with stderr/cause and persists status:error (not up) when post-start probe fails', async () => {
     saveCodebases(metaPath, [localEntry({ status: 'down', error: 'daemon offline' })])
     const { deps } = makeDeps([{ stdout: JSON.stringify({ status: 'ready', port: 8766 }), stderr: 'bind warning' }])
     deps.postStartProbe = vi.fn<DaemonAliveProbe>(async () => false)
     await expect(startLocalDaemon(deps, metaPath, localEntry({ status: 'down' })))
       .rejects.toThrow(/reported port 8766 but post-start probe failed.*bind warning/s)
     const [written] = loadCodebases(metaPath)
-    expect(written?.status).toBe('down')
-    expect(written?.error).toBe('daemon offline')
+    expect(written?.status).toBe('error')
+    expect(written?.error).toContain('post-start probe failed')
+    expect(written?.error).toContain('bind warning')
   })
 
-  it('throws when post-start probe throws, preserving metadata', async () => {
+  it('throws when post-start probe throws and persists status:error', async () => {
     saveCodebases(metaPath, [localEntry({ status: 'down' })])
     const { deps } = makeDeps([{ stdout: JSON.stringify({ status: 'ready', port: 8766 }), stderr: 'child-stderr' }])
     deps.postStartProbe = vi.fn<DaemonAliveProbe>(async () => { throw new Error('probe boom') })
     await expect(startLocalDaemon(deps, metaPath, localEntry({ status: 'down' })))
       .rejects.toThrow(/probe boom/)
-    expect(loadCodebases(metaPath)[0]?.status).toBe('down')
+    const [written] = loadCodebases(metaPath)
+    expect(written?.status).toBe('error')
+    expect(written?.error).toContain('probe boom')
+  })
+
+  it('persists status:error on a signaled exit instead of leaving a stale up', async () => {
+    saveCodebases(metaPath, [localEntry({ status: 'up' })])
+    const { deps } = makeDeps([{ code: 0, signal: 'SIGTERM' }])
+    await expect(startLocalDaemon(deps, metaPath, localEntry({ status: 'up' }))).rejects.toThrow(/killed \(SIGTERM\)/)
+    const [written] = loadCodebases(metaPath)
+    expect(written?.status).toBe('error')
+    expect(written?.error).toContain('SIGTERM')
   })
 
   it('starts an unregistered workspace without writing any codebase metadata', async () => {
@@ -288,11 +307,11 @@ describe('healLocalCodebase — probe first, start only when dead', () => {
   })
 
   it('starts the daemon and reports `started` when the recorded endpoint is dead', async () => {
-    saveCodebases(metaPath, [localEntry()])
+    saveCodebases(metaPath, [realLocalEntry()])
     const { deps, calls } = makeDeps([{ stdout: JSON.stringify({ status: 'ready', port: 8766 }) }])
     const probe = vi.fn(async () => false)
 
-    const result = await healLocalCodebase(deps, metaPath, localEntry(), probe)
+    const result = await healLocalCodebase(deps, metaPath, realLocalEntry(), probe)
 
     expect(result).toBe('started')
     expect(calls).toHaveLength(1)
@@ -303,8 +322,10 @@ describe('healLocalCodebase — probe first, start only when dead', () => {
   it('starts the daemon without probing when no port was ever recorded', async () => {
     const { deps, calls } = makeDeps()
     const probe = vi.fn(async () => true)
+    const realNoPort = realLocalEntry()
+    delete realNoPort.localPort
 
-    const result = await healLocalCodebase(deps, metaPath, withoutLocalPort(), probe)
+    const result = await healLocalCodebase(deps, metaPath, realNoPort, probe)
 
     expect(result).toBe('started')
     expect(probe).not.toHaveBeenCalled()
@@ -313,7 +334,7 @@ describe('healLocalCodebase — probe first, start only when dead', () => {
 
   it('propagates a start failure instead of reporting a heal', async () => {
     const { deps } = makeDeps([{ code: 1, stderr: 'spawn vectr ENOENT' }])
-    await expect(healLocalCodebase(deps, metaPath, localEntry(), async () => false))
+    await expect(healLocalCodebase(deps, metaPath, realLocalEntry(), async () => false))
       .rejects.toThrow(/ENOENT/)
   })
 
@@ -344,11 +365,11 @@ describe('healLocalCodebase — port reconciliation against the daemon registry'
   })
 
   it('reconciles and then starts the daemon when the registry port is also dead', async () => {
-    saveCodebases(metaPath, [localEntry({ localPort: 8765 })])
+    saveCodebases(metaPath, [realLocalEntry({ localPort: 8765 })])
     const { deps, calls } = makeDeps([{ stdout: JSON.stringify({ status: 'ready', port: 8766 }) }])
     const probe = vi.fn(async ({ port }: { port: number }) => port !== 8766)
 
-    const result = await healLocalCodebase(deps, metaPath, localEntry({ localPort: 8765 }), probe, () => 8766)
+    const result = await healLocalCodebase(deps, metaPath, realLocalEntry({ localPort: 8765 }), probe, () => 8766)
 
     expect(result).toBe('started')
     expect(calls).toHaveLength(1)

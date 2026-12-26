@@ -262,7 +262,8 @@ describe('post-start readiness — cold warmup is a successful spawn', () => {
     await expect(startLocalDaemon(deps, metaPath, entry({ status: 'down' })))
       .rejects.toThrow(/not ready after 2 attempts \(last: unreachable\)/)
     expect(probe).toHaveBeenCalledTimes(2)
-    expect(loadCodebases(metaPath)[0]?.status).toBe('down')
+    expect(loadCodebases(metaPath)[0]?.status).toBe('error')
+    expect(loadCodebases(metaPath)[0]?.error).toContain('not ready after 2 attempts')
   })
 
   it('retries a transient no-answer, then succeeds on a warmup answer', async () => {

@@ -15,7 +15,7 @@ import { homedir, tmpdir } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { evaluateReadiness, isPortListening, isValidTcpPort, normalizeWorkspacePath, type ReadinessVerdict } from './probe'
 import { DEFAULT_HOST, WORKSPACE_KEY_LENGTH, resolveInstance, type InstanceEntry, type InstancesFile } from './registry'
@@ -829,6 +829,46 @@ function persist(metaPath: string, entry: CodebaseEntry): void {
 }
 
 /**
+ * Persist `entry` as `status: 'error'` with `error` set. Callers that already
+ * know the failure (startup heal's missing-directory guard, a failed
+ * `vectr start`) use this so the metadata never keeps claiming the last
+ * known-good state while the daemon is actually down.
+ */
+export function persistCodebaseError(metaPath: string, entry: CodebaseEntry, error: string): void {
+  // Patch `status`/`error` by slug against the CURRENT persisted entry,
+  // never rewrite the caller's snapshot wholesale: ensureTunnelUp /
+  // startRemoteDaemon may already have persisted a fresh localPort,
+  // remotePort, tunnelPid or tunnelCtl before the caller failed, and a
+  // whole-entry write from a stale snapshot would resurrect the old values.
+  // No upsert when the slug is not persisted yet: a failed start of an
+  // unregistered entry (createCodebase's fail-closed path) must not invent
+  // a metadata entry for a workspace that was never registered.
+  updateCodebaseEntry(metaPath, entry.slug, { status: 'error', error })
+}
+
+/**
+ * Merge `patch` into the persisted entry for `slug` and save. Returns the
+ * updated entry, or `undefined` when no entry has that slug.
+ */
+export function updateCodebaseEntry(
+  metaPath: string,
+  slug: string,
+  patch: { [K in keyof CodebaseEntry]?: CodebaseEntry[K] | undefined },
+): CodebaseEntry | undefined {
+  const list = loadCodebases(metaPath)
+  const idx = list.findIndex(e => e.slug === slug)
+  if (idx === -1) return undefined
+  const next: CodebaseEntry = { ...list[idx]! }
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) delete (next as unknown as Record<string, unknown>)[key]
+    else (next as unknown as Record<string, unknown>)[key] = value
+  }
+  list[idx] = next
+  saveCodebases(metaPath, list)
+  return next
+}
+
+/**
  * Delete a codebase: stop the daemon (local or remote), kill the tunnel, and
  * remove the entry from metadata.
  * @param deps - injected runners.
@@ -1345,8 +1385,9 @@ export function daemonDirectoryOf(entry: Pick<CodebaseEntry, 'workspace' | 'path
  * @param recordedPort - injected exact-match registry lookup (see
  *   {@link RecordedPortLookup}); omit to skip reconciliation entirely.
  * @returns `'alive'`, `'reconciled'`, or `'started'`.
- * @throws when the daemon was dead and could not be started; metadata is
- *   untouched by the failed start (a completed reconciliation still persists).
+ * @throws when the daemon was dead and could not be started; the failed start
+ *   persists `status: 'error'` with the diagnostic (a completed reconciliation
+ *   still persists first).
  */
 export async function healLocalCodebase(
   deps: CodebaseDeps,
@@ -1386,6 +1427,25 @@ export async function healLocalCodebase(
     if (typeof workspace === 'string' && typeof target.localPort === 'number' && (await probe({ host, port: target.localPort, workspace }))) {
       return reconciled ? 'reconciled' : 'alive'
     }
+    // Existence guard, AFTER the probe and BEFORE any spawn: a live daemon
+    // is never disturbed by a directory check, but a registered directory
+    // that no longer exists must not be respawned into on every boot. The
+    // failure is persisted as status:'error' so the metadata stops lying.
+    if (typeof workspace === 'string' && workspace !== '') {
+      let stat: ReturnType<typeof statSync> | undefined
+      try {
+        stat = statSync(workspace, { throwIfNoEntry: false })
+      } catch (error) {
+        const message = `no such workspace directory: ${workspace} (${String(error)})`
+        persistCodebaseError(metaPath, target, message)
+        throw new Error(message)
+      }
+      if (stat === undefined || !stat.isDirectory()) {
+        const message = `no such workspace directory: ${workspace}`
+        persistCodebaseError(metaPath, target, message)
+        throw new Error(message)
+      }
+    }
     // `startLocalDaemon` re-checks the registry under the lock and reuses a
     // live daemon on any port for this directory; a reuse is a heal, not a start.
     const outcome = await startLocalDaemon(deps, metaPath, target)
@@ -1411,8 +1471,9 @@ export async function healLocalCodebase(
  * port cannot follow it.
  *
  * `status` is moved back to `'up'` and `error` cleared only AFTER `vectr start`
- * reports a bound port; a failure throws with the child's stderr and leaves the
- * metadata file untouched (no lying status).
+ * reports a bound port; a failure throws with the child's stderr and persists
+ * `status: 'error'` with that diagnostic when a metadata path was given (no
+ * lying status).
  *
  * @param deps - injected runners (a `spawnRunner` that executes `vectr`).
  * @param metaPath - metadata file to persist the new port/status into.
@@ -1464,6 +1525,12 @@ async function startLocalDaemonCore(
   entry: CodebaseEntry,
   opts: { persistMetaPath?: string },
 ): Promise<LocalDaemonStartOutcome> {
+  // The error-persisting catch wraps the WHOLE start, not just the spawn:
+  // the type/path validation, the pre-spawn reuse check (a corrupt
+  // instances.json throws fail-closed) and the mode-check registry read can
+  // all fail before any spawn, and each must leave status:'error' behind
+  // instead of the stale 'up' the metadata was carrying.
+  try {
   if (entry.type !== 'local') {
     throw new Error(`startLocalDaemon: ${entry.slug} is not a local codebase`)
   }
@@ -1471,7 +1538,7 @@ async function startLocalDaemonCore(
     throw new Error(`startLocalDaemon: ${entry.slug} has no path to start`)
   }
 
-  return withLocalDaemonLock(async () => {
+  return await withLocalDaemonLock(async () => {
     // Pre-spawn reuse check, INSIDE the lock and against a fresh registry read:
     // every caller (heal, startup sweep, manual start) used to probe at most
     // the recorded port / the hash-keyed record, so a live daemon on any other
@@ -1526,6 +1593,7 @@ async function startLocalDaemonCore(
       }
     }
     const flags = modeStartFlags(resolveStartMode({ registryMode, storedMode: deps.modeLookup?.(daemonDirectory) }))
+    try {
     const handle = deps.spawnRunner('vectr', ['start', '--path', entry.path, ...flags, '--json'])
     const result = await handle.promise
 
@@ -1624,7 +1692,41 @@ async function startLocalDaemonCore(
     }
 
     return { slug: entry.slug, port: parsed.port, portChanged, previousPort, ...(observedReadiness !== undefined ? { readiness: observedReadiness } : {}) }
+    } catch (error) {
+      // A failed spawn must not leave metadata claiming the old state: when
+      // the caller gave us a metadata file, record the failure as
+      // status:'error' with the real diagnostic, then rethrow. Patch-only
+      // (persistCodebaseError): an already-persisted entry gets its
+      // status/error updated in place, while a failed createCodebase spawn
+      // — whose provisional entry was never persisted — must not invent a
+      // ghost entry that would occupy its serverName on retry. A persist
+      // failure here must not mask the spawn failure itself.
+      if (opts.persistMetaPath !== undefined) {
+        try {
+          persistCodebaseError(opts.persistMetaPath, entry, String(error))
+        } catch {
+          // metadata write failed; the original spawn error still propagates.
+        }
+      }
+      throw error
+    }
   })
+  } catch (error) {
+    // Pre-spawn failures (validation, reuse check, mode-check registry read)
+    // escape the spawn-only catch above; persist them the same way so the
+    // metadata never keeps claiming a stale 'up'. Spawn failures arrive here
+    // already persisted by the inner catch — re-patching the same
+    // status/error is idempotent. A persist failure must not mask the
+    // original error.
+    if (opts.persistMetaPath !== undefined) {
+      try {
+        persistCodebaseError(opts.persistMetaPath, entry, String(error))
+      } catch {
+        // metadata write failed; the original error still propagates.
+      }
+    }
+    throw error
+  }
 }
 
 /**
@@ -1870,6 +1972,13 @@ async function healTunnelOnce(
  */
 function downgrade(metaPath: string, entry: CodebaseEntry, msg: string): void {
   try {
+    // Whole-entry write is correct here: every caller passes its CURRENT,
+    // already-evolved entry (startRemoteDaemon reassigns `entry` after
+    // resolving a new remotePort and after ensureTunnelUp returns the
+    // reallocated entry; healTunnelOnce passes the entry it was handed).
+    // A patch-by-slug would drop a resolved-but-not-yet-persisted
+    // remotePort. Callers that only hold a stale loop snapshot must use
+    // updateCodebaseEntry instead — see startupHeal's remote catch.
     persist(metaPath, { ...entry, status: 'error', error: msg })
   } catch {
     // Persistence failed, but the diagnostic is the return value's `error`;

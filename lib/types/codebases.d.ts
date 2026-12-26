@@ -236,6 +236,20 @@ export declare function resolveRemotePort(ssh: (args: string[]) => SpawnHandle, 
 /** Best-effort parse of a remote `vectr start` port line from stdout or combined output. */
 export declare function parseRemotePort(output: string): number | undefined;
 /**
+ * Persist `entry` as `status: 'error'` with `error` set. Callers that already
+ * know the failure (startup heal's missing-directory guard, a failed
+ * `vectr start`) use this so the metadata never keeps claiming the last
+ * known-good state while the daemon is actually down.
+ */
+export declare function persistCodebaseError(metaPath: string, entry: CodebaseEntry, error: string): void;
+/**
+ * Merge `patch` into the persisted entry for `slug` and save. Returns the
+ * updated entry, or `undefined` when no entry has that slug.
+ */
+export declare function updateCodebaseEntry(metaPath: string, slug: string, patch: {
+    [K in keyof CodebaseEntry]?: CodebaseEntry[K] | undefined;
+}): CodebaseEntry | undefined;
+/**
  * Delete a codebase: stop the daemon (local or remote), kill the tunnel, and
  * remove the entry from metadata.
  * @param deps - injected runners.
@@ -501,8 +515,9 @@ export declare function daemonDirectoryOf(entry: Pick<CodebaseEntry, 'workspace'
  * @param recordedPort - injected exact-match registry lookup (see
  *   {@link RecordedPortLookup}); omit to skip reconciliation entirely.
  * @returns `'alive'`, `'reconciled'`, or `'started'`.
- * @throws when the daemon was dead and could not be started; metadata is
- *   untouched by the failed start (a completed reconciliation still persists).
+ * @throws when the daemon was dead and could not be started; the failed start
+ *   persists `status: 'error'` with the diagnostic (a completed reconciliation
+ *   still persists first).
  */
 export declare function healLocalCodebase(deps: CodebaseDeps, metaPath: string, entry: CodebaseEntry, probe: DaemonAliveProbe, recordedPort?: RecordedPortLookup): Promise<LocalHealResult>;
 /**
@@ -519,8 +534,9 @@ export declare function healLocalCodebase(deps: CodebaseDeps, metaPath: string, 
  * port cannot follow it.
  *
  * `status` is moved back to `'up'` and `error` cleared only AFTER `vectr start`
- * reports a bound port; a failure throws with the child's stderr and leaves the
- * metadata file untouched (no lying status).
+ * reports a bound port; a failure throws with the child's stderr and persists
+ * `status: 'error'` with that diagnostic when a metadata path was given (no
+ * lying status).
  *
  * @param deps - injected runners (a `spawnRunner` that executes `vectr`).
  * @param metaPath - metadata file to persist the new port/status into.

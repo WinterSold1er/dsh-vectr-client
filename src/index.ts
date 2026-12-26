@@ -63,6 +63,9 @@ import {
   loadCodebases,
   migrateCodebases,
   patchCodebase,
+  saveCodebases,
+  startRemoteDaemon,
+  updateCodebaseEntry,
   CodebaseError,
   startCodebaseDaemon,
   startUnregisteredLocalDaemon,
@@ -291,7 +294,9 @@ export function _resetStartupHealCooldownForTests(): void {
  * are the previously-deadlocked states that were only surfaced to the user and
  * never automatically recovered. Both shapes are healable now:
  *
- *  - `remote` → {@link ensureTunnelUp} reopens the ssh tunnel.
+ *  - `remote` → {@link ensureTunnelUp} reopens the ssh tunnel, then a
+ *    `/v1/status` probe through it; a dead remote daemon is restarted via
+ *    {@link startRemoteDaemon}.
  *  - `local`  → {@link healLocalCodebase} restarts the vectr daemon when its
  *    port is dead. A host restart SIGTERMs every daemon inside the service
  *    cgroup, and previously nothing ever started them again.
@@ -1066,7 +1071,9 @@ export function localRegistryTruth(
  *
  * Local work is processed strictly sequentially (`for ... of` with `await`),
  * so projects don't all storm the local port allocator concurrently at boot.
- * Remote codebase tunnels continue to be kicked off in the background.
+ * Remote entries are healed sequentially too: tunnel first, then a
+ * `/v1/status` probe through the forward, then `startRemoteDaemon` when the
+ * remote daemon itself is down.
  *
  * Unregistered candidates (2)/(3) are started through
  * {@link startUnregisteredLocalDaemon}, which never writes
@@ -1124,14 +1131,52 @@ export async function startupHeal(
     // Cooldown: skip if we already attempted this slug too recently. The
     // timestamp is kept in-process; it does not survive a restart, which is
     // fine — a fresh process starts with a clean slate and one attempt.
+    // The timestamp is written only AFTER a successful attempt: writing it
+    // before the attempt suppressed every retry for 30s after a failure
+    // (missing directory, dead remote daemon) even though nothing succeeded.
     const lastAttempt = startupHealCooldown.get(entry.slug)
     if (lastAttempt !== undefined && now - lastAttempt < STARTUP_HEAL_COOLDOWN_MS) continue
-    startupHealCooldown.set(entry.slug, now)
     if (entry.type === 'remote') {
-      void ensureTunnelUp(deps, codebasesPath, entry).catch((err) => {
-        ctx.logger.warn(`vectr-client: could not re-establish tunnel for ${entry.slug}: ${String(err)}`)
-      })
+      try {
+        const tunnel = await ensureTunnelUp(deps, codebasesPath, entry)
+        if (tunnel.error !== undefined) throw new Error(tunnel.error)
+        const current = tunnel.entry
+        // Tunnel up is not daemon up: probe /v1/status through the forward
+        // (workspace identity = entry.path, the directory the remote daemon
+        // serves). A tunnel whose remote daemon is down answered with a
+        // reset connection while the metadata still claimed 'up'.
+        let alive = false
+        if (typeof current.localPort === 'number') {
+          alive = await probe({ host: DEFAULT_HOST, port: current.localPort, workspace: entry.path })
+        }
+        if (!alive) {
+          await startRemoteDaemon(deps, codebasesPath, current)
+          ctx.logger.info(`vectr-client: restarted remote vectr daemon for ${entry.slug}`)
+        }
+        startupHealCooldown.set(entry.slug, now)
+      } catch (err) {
+        // startRemoteDaemon already downgrades on most failures; persist
+        // here too so tunnel/probe failures (which never reach it) do not
+        // leave a stale 'up' behind. Patch ONLY status/error by slug
+        // against the current persisted entry: `entry` is the loop snapshot
+        // from before ensureTunnelUp/startRemoteDaemon, which may already
+        // have persisted a reallocated localPort, a resolved remotePort or
+        // fresh tunnelPid/tunnelCtl — rewriting the stale snapshot would
+        // resurrect the old values. A persist failure must not mask the
+        // original diagnostic.
+        try {
+          updateCodebaseEntry(codebasesPath, entry.slug, { status: 'error', error: String(err) })
+        } catch (persistError) {
+          ctx.logger.warn(`vectr-client: could not persist remote heal failure for ${entry.slug}: ${String(persistError)}`)
+        }
+        startupHealCooldown.delete(entry.slug)
+        ctx.logger.warn(`vectr-client: could not heal remote vectr daemon for ${entry.slug}: ${String(err)}`)
+      }
     } else {
+      // The existence guard lives in healLocalCodebase, after its probe and
+      // before any spawn: a live daemon is never disturbed by a directory
+      // check, while a missing directory is persisted as status:'error'
+      // instead of being respawned into on every boot.
       // Local daemon: a host restart SIGTERMs every daemon in this service's
       // cgroup and nothing used to start them again. Heal reconciles the
       // metadata port against the daemon registry first (only when the registry
@@ -1170,7 +1215,25 @@ export async function startupHeal(
         if (result === 'started') {
           ctx.logger.info(`vectr-client: restarted local vectr daemon for ${entry.slug}`)
         }
+        startupHealCooldown.set(entry.slug, now)
       } catch (err) {
+        // startLocalDaemon / healLocalCodebase already persist
+        // status:'error' (with the clean diagnostic) for their own failures
+        // (validation, reuse/mode registry reads, spawn, probe, missing
+        // directory). Only patch by slug as a backstop when the persisted
+        // entry is NOT already 'error' — failures outside those helpers
+        // (e.g. a reconcile persist) — so this never overwrites a more
+        // precise diagnostic with String(err). Patching only these two
+        // fields preserves any newer fields persisted during the attempt.
+        try {
+          const current = loadCodebases(codebasesPath).find(e => e.slug === entry.slug)
+          if (current === undefined || current.status !== 'error') {
+            updateCodebaseEntry(codebasesPath, entry.slug, { status: 'error', error: String(err) })
+          }
+        } catch (persistError) {
+          ctx.logger.warn(`vectr-client: could not persist local heal failure for ${entry.slug}: ${String(persistError)}`)
+        }
+        startupHealCooldown.delete(entry.slug)
         ctx.logger.warn(`vectr-client: could not restart local vectr daemon for ${entry.slug}: ${String(err)}`)
       }
     }
@@ -1754,14 +1817,30 @@ export interface StartAllDeps {
    * in tests unless the spec is about mode persistence.
    */
   recordMode?: (workspace: string, mode: PersistedMode) => void
+  /**
+   * Registered codebases (`vectr-codebases.json`, production:
+   * {@link loadCodebases}). The sweep unions local entries with no
+   * `instances.json` record, so a registered workspace whose daemon record
+   * was pruned is still started. Absent (tests that do not exercise the
+   * registered union): no registered-only candidates.
+   */
+  readCodebases?: () => CodebaseEntry[]
+  /** Codebase metadata file; when set, registered entries are read with
+   *  {@link loadCodebases} and updated with {@link updateCodebaseEntry}. */
+  codebasesPath?: string
+  /** Write the full registered-codebases list (alternative to `codebasesPath`). */
+  writeCodebases?: (entries: CodebaseEntry[]) => void
 }
 
 /**
- * Start the vectr daemon for every known workspace — registry entries plus
- * `deps.discover()` entries that have no registry record — strictly one at a
- * time (deterministic order: registry by port ascending then workspace path,
- * then discovered-only by path ascending — `instances.json` is keyed by sha256
- * hash, so its own key order carries no meaning). Sequential by construction:
+ * Start the vectr daemon for every known workspace — registry entries, local
+ * `vectr-codebases.json` entries with no registry record, plus
+ * `deps.discover()` entries with neither — strictly one at a time
+ * (deterministic order: registry by port ascending then workspace path, then
+ * registered-only by path, then discovered-only by path ascending —
+ * `instances.json` is keyed by sha256 hash, so its own key order carries no
+ * meaning). Registered-only starts update the codebase metadata to the real
+ * outcome. Sequential by construction:
  * concurrent `vectr start` runs race on free-port discovery and on the
  * lock-guarded `instances.json` write.
  *
@@ -1843,6 +1922,37 @@ export async function startAllDaemons(deps: StartAllDeps, body: unknown): Promis
     }
     if (remembered === applied) return
     deps.recordMode?.(workspace, applied)
+  }
+
+  const readRegisteredEntries = (): CodebaseEntry[] => {
+    try {
+      if (deps.readCodebases !== undefined) return deps.readCodebases()
+      if (deps.codebasesPath !== undefined) return loadCodebases(deps.codebasesPath)
+    } catch (error) {
+      deps.warn?.(`vectr-client: cannot load codebases (${String(error)}); registered-only start-all candidates skipped`)
+    }
+    return []
+  }
+  const updateRegisteredEntry = (slug: string, patch: { [K in keyof CodebaseEntry]?: CodebaseEntry[K] | undefined }): void => {
+    try {
+      if (deps.codebasesPath !== undefined) {
+        updateCodebaseEntry(deps.codebasesPath, slug, patch)
+        return
+      }
+      if (deps.readCodebases !== undefined && deps.writeCodebases !== undefined) {
+        deps.writeCodebases(deps.readCodebases().map(e => {
+          if (e.slug !== slug) return e
+          const next: CodebaseEntry = { ...e }
+          for (const [key, value] of Object.entries(patch)) {
+            if (value === undefined) delete (next as unknown as Record<string, unknown>)[key]
+            else (next as unknown as Record<string, unknown>)[key] = value
+          }
+          return next
+        }))
+      }
+    } catch (error) {
+      deps.warn?.(`vectr-client: could not update codebase metadata for ${slug}: ${String(error)}`)
+    }
   }
 
   // One result per workspace: duplicate registry records for the same
@@ -2009,6 +2119,136 @@ export async function startAllDaemons(deps: StartAllDeps, body: unknown): Promis
     const key = normalizeWorkspacePath(path)
     if (!recordedModes.has(key)) recordedModes.set(key, mode)
   }
+  // Registered-only local codebases: present in vectr-codebases.json but with
+  // no instances.json record (pruned after a crash, or never spawned). The
+  // registry + discovery sweeps above cannot see them, so they were invisible
+  // to start-all even though the user registered them. Deduped against the
+  // registry sweep by daemon directory (`entry.path`), not `entry.workspace`.
+  const registeredCandidates: Array<{ entry: CodebaseEntry, workspace: string }> = []
+  {
+    const seenRegistered = new Set<string>()
+    const byDir = readRegisteredEntries()
+      .filter(e => e.type === 'local')
+      .map(e => ({ entry: e, workspace: daemonDirectoryOf(e) ?? '' }))
+      .filter(({ workspace }) => workspace.trim() !== '')
+      .sort((a, b) => normalizeWorkspacePath(a.workspace).localeCompare(normalizeWorkspacePath(b.workspace)))
+    for (const candidate of byDir) {
+      const key = normalizeWorkspacePath(candidate.workspace)
+      if (known.has(key) || seenRegistered.has(key)) continue
+      seenRegistered.add(key)
+      known.add(key)
+      registeredCandidates.push(candidate)
+    }
+  }
+  for (const { entry: regEntry, workspace } of registeredCandidates) {
+    const remembered = deps.modeLookup?.(workspace)
+    const mode = resolveStartMode({
+      forcedMemoryOnly,
+      registryMode: recordedModes.get(workspace),
+      storedMode: remembered,
+    })
+    try {
+      // Probe the recorded port BEFORE the directory check (same order as
+      // healLocalCodebase): the daemon may be up without a registry record
+      // (started by hand), and a directory deleted after registration must
+      // not make a live daemon read as 'no such workspace directory' or
+      // trigger a respawn. Only a dead recorded port falls through to the
+      // existence check below.
+      if (typeof regEntry.localPort === 'number') {
+        const before = await deps.probe({ workspace, port: regEntry.localPort, host: DEFAULT_HOST })
+        if (before.alive) {
+          results.push({ workspace, port: regEntry.localPort, status: 'already-running' })
+          updateRegisteredEntry(regEntry.slug, { status: 'up', error: undefined })
+          continue
+        }
+      }
+      let stat: ReturnType<typeof statSync> | undefined
+      try {
+        stat = statSync(workspace, { throwIfNoEntry: false })
+      } catch (error) {
+        const message = `no such workspace directory: ${workspace} (${String(error)})`
+        results.push({ workspace, port: null, status: 'failed', error: message })
+        updateRegisteredEntry(regEntry.slug, { status: 'error', error: message })
+        continue
+      }
+      if (stat === undefined || !stat.isDirectory()) {
+        const message = `no such workspace directory: ${workspace}`
+        results.push({ workspace, port: null, status: 'failed', error: message })
+        updateRegisteredEntry(regEntry.slug, { status: 'error', error: message })
+        continue
+      }
+      // A registry record may have appeared since the initial snapshot.
+      let fresh: InstanceEntry | undefined
+      let freshInstances: InstancesFile | undefined
+      let freshAttempted = false
+      let freshReadFailed = false
+      let freshError: unknown
+      try {
+        freshAttempted = true
+        freshInstances = deps.readInstances()
+        if (freshInstances !== undefined) fresh = resolveInstanceExact(freshInstances, workspace)
+      } catch (error) {
+        freshReadFailed = true
+        freshError = error
+        deps.warn?.(`vectr-client: cannot refresh daemon registry (${String(error)}); refusing to start registered workspace ${workspace}`)
+      }
+      if (fresh !== undefined && (await deps.probe(fresh)).alive) {
+        results.push({ workspace, port: fresh.port, status: 'already-running' })
+        updateRegisteredEntry(regEntry.slug, { status: 'up', localPort: fresh.port, error: undefined })
+        continue
+      }
+      const lookup = await liveInstanceForWorkspace(deps, workspace, {
+        instances: freshInstances,
+        attempted: freshAttempted,
+        readFailed: freshReadFailed,
+        error: freshError,
+        fallback: initialInstances,
+      })
+      if (lookup.readFailed) {
+        const message = `cannot refresh daemon registry (${String(lookup.error)}); refusing to spawn without a fresh registry read for ${workspace}`
+        results.push({ workspace, port: null, status: 'failed', error: message })
+        updateRegisteredEntry(regEntry.slug, { status: 'error', error: message })
+        continue
+      }
+      if (lookup.instance !== undefined) {
+        results.push({ workspace, port: lookup.instance.port, status: 'already-running' })
+        updateRegisteredEntry(regEntry.slug, { status: 'up', localPort: lookup.instance.port, error: undefined })
+        continue
+      }
+      const started = await deps.start({
+        workspace,
+        memoryOnly: mode === 'memory_only',
+        ...(mode === 'search_only' ? { searchOnly: true } : {}),
+      })
+      if (!started.ok) {
+        const message = started.error ?? `vectr start failed: ${started.stderr ?? 'no diagnostic'}`
+        results.push({ workspace, port: null, status: 'failed', error: message })
+        updateRegisteredEntry(regEntry.slug, { status: 'error', error: message })
+        continue
+      }
+      const refreshed = resolveInstanceExact(deps.readInstances() ?? {}, workspace)
+      if (refreshed === undefined) {
+        const message = 'daemon started but no registry entry was recorded for the workspace'
+        results.push({ workspace, port: null, status: 'failed', error: message })
+        updateRegisteredEntry(regEntry.slug, { status: 'error', error: message })
+        continue
+      }
+      const after = await deps.probe(refreshed)
+      if (after.alive) {
+        rememberAppliedMode(workspace, mode, remembered, toPersistedMode(recordedModes.get(workspace)))
+        results.push({ workspace, port: refreshed.port, status: 'started' })
+        updateRegisteredEntry(regEntry.slug, { status: 'up', localPort: refreshed.port, error: undefined })
+      } else {
+        const message = `daemon did not answer the post-start probe (${after.reason ?? 'no reason reported'})`
+        results.push({ workspace, port: refreshed.port, status: 'failed', error: message })
+        updateRegisteredEntry(regEntry.slug, { status: 'error', localPort: refreshed.port, error: message })
+      }
+    } catch (error) {
+      results.push({ workspace, port: null, status: 'failed', error: String(error) })
+      updateRegisteredEntry(regEntry.slug, { status: 'error', error: String(error) })
+    }
+  }
+
   const extras = discovered
     .filter(root => typeof root?.workspace === 'string' && root.workspace.trim() !== '')
     .map(root => normalizeWorkspacePath(root.workspace))
@@ -2392,6 +2632,9 @@ export function buildStartAllDeps(
         ctx.logger.warn(`vectr-client: could not persist ${mode} mode for ${workspace} in ${modesPath}`)
       }
     },
+    codebasesPath: config.codebasesPath,
+    readCodebases: () => loadCodebases(config.codebasesPath),
+    writeCodebases: entries => saveCodebases(config.codebasesPath, entries),
   }
 }
 

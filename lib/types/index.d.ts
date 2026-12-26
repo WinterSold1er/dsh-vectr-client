@@ -167,7 +167,9 @@ export declare function _resetStartupHealCooldownForTests(): void;
  * are the previously-deadlocked states that were only surfaced to the user and
  * never automatically recovered. Both shapes are healable now:
  *
- *  - `remote` → {@link ensureTunnelUp} reopens the ssh tunnel.
+ *  - `remote` → {@link ensureTunnelUp} reopens the ssh tunnel, then a
+ *    `/v1/status` probe through it; a dead remote daemon is restarted via
+ *    {@link startRemoteDaemon}.
  *  - `local`  → {@link healLocalCodebase} restarts the vectr daemon when its
  *    port is dead. A host restart SIGTERMs every daemon inside the service
  *    cgroup, and previously nothing ever started them again.
@@ -386,7 +388,9 @@ export declare function localRegistryTruth(instances: InstancesFile | undefined,
  *
  * Local work is processed strictly sequentially (`for ... of` with `await`),
  * so projects don't all storm the local port allocator concurrently at boot.
- * Remote codebase tunnels continue to be kicked off in the background.
+ * Remote entries are healed sequentially too: tunnel first, then a
+ * `/v1/status` probe through the forward, then `startRemoteDaemon` when the
+ * remote daemon itself is down.
  *
  * Unregistered candidates (2)/(3) are started through
  * {@link startUnregisteredLocalDaemon}, which never writes
@@ -491,13 +495,29 @@ export interface StartAllDeps {
      * in tests unless the spec is about mode persistence.
      */
     recordMode?: (workspace: string, mode: PersistedMode) => void;
+    /**
+     * Registered codebases (`vectr-codebases.json`, production:
+     * {@link loadCodebases}). The sweep unions local entries with no
+     * `instances.json` record, so a registered workspace whose daemon record
+     * was pruned is still started. Absent (tests that do not exercise the
+     * registered union): no registered-only candidates.
+     */
+    readCodebases?: () => CodebaseEntry[];
+    /** Codebase metadata file; when set, registered entries are read with
+     *  {@link loadCodebases} and updated with {@link updateCodebaseEntry}. */
+    codebasesPath?: string;
+    /** Write the full registered-codebases list (alternative to `codebasesPath`). */
+    writeCodebases?: (entries: CodebaseEntry[]) => void;
 }
 /**
- * Start the vectr daemon for every known workspace — registry entries plus
- * `deps.discover()` entries that have no registry record — strictly one at a
- * time (deterministic order: registry by port ascending then workspace path,
- * then discovered-only by path ascending — `instances.json` is keyed by sha256
- * hash, so its own key order carries no meaning). Sequential by construction:
+ * Start the vectr daemon for every known workspace — registry entries, local
+ * `vectr-codebases.json` entries with no registry record, plus
+ * `deps.discover()` entries with neither — strictly one at a time
+ * (deterministic order: registry by port ascending then workspace path, then
+ * registered-only by path, then discovered-only by path ascending —
+ * `instances.json` is keyed by sha256 hash, so its own key order carries no
+ * meaning). Registered-only starts update the codebase metadata to the real
+ * outcome. Sequential by construction:
  * concurrent `vectr start` runs race on free-port discovery and on the
  * lock-guarded `instances.json` write.
  *

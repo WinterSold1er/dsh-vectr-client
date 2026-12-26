@@ -186,7 +186,7 @@ describe('scanWorkspaces mode boundary', () => {
     const port = await startDaemon()
     await writeRegistry({ aa: { workspace: '/ws/mem', port, mode: 'memory-only', host: '127.0.0.1' } })
 
-    const views = await scanWorkspaces(ctx, registryPath)
+    const views = await scanWorkspaces(ctx, registryPath, { codebasesPath: join(tmp, 'absent-codebases.json') })
 
     expect(views).toHaveLength(1)
     expect(views[0]!.live).toBe(true)
@@ -200,7 +200,7 @@ describe('scanWorkspaces mode boundary', () => {
     // Port 1 is essentially never listening, so the row takes the not-alive branch.
     await writeRegistry({ bb: { workspace: '/ws/mem-dead', port: 1, mode: 'memory-only', host: '127.0.0.1' } })
 
-    const views = await scanWorkspaces(ctx, registryPath)
+    const views = await scanWorkspaces(ctx, registryPath, { codebasesPath: join(tmp, 'absent-codebases.json') })
 
     expect(views).toHaveLength(1)
     expect(views[0]!.live).toBe(false)

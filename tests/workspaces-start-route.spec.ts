@@ -247,7 +247,7 @@ describe('GET /api/vectr/workspaces wiring', () => {
     const { deps } = makeDeps({}, { probe: () => ({ alive: false, reason: 'PORT_CLOSED' }) })
     const routes = routesOf(registryPath, deps, () => [
       { workspace: '/ws/never-started', title: 'never started' },
-    ])
+    ], join(tmp, 'absent-codebases.json'))
 
     const route = routes.get('/api/vectr/workspaces')
     if (route === undefined) throw new Error('GET /api/vectr/workspaces was not registered')

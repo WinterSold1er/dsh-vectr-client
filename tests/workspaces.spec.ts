@@ -114,10 +114,12 @@ function startDaemon(opts: Partial<DaemonSim> = {}): Promise<DaemonSim> {
 
 let tmp: string
 let registryPath: string
+let absentCodebases: string
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), 'vectr-ws-'))
   registryPath = join(tmp, 'instances.json')
+  absentCodebases = join(tmp, 'absent-codebases.json')
 })
 
 afterEach(async () => {
@@ -132,14 +134,14 @@ async function writeRegistry(entries: Record<string, InstanceEntry>): Promise<vo
 
 describe('scanWorkspaces', () => {
   it('returns empty list when the registry file is absent', async () => {
-    const views = await scanWorkspaces(ctx, join(tmp, 'missing.json'))
+    const views = await scanWorkspaces(ctx, join(tmp, 'missing.json'), { codebasesPath: absentCodebases })
     expect(views).toEqual([])
   })
 
   it('assembles online rows with status fields', async () => {
     const a = await startDaemon()
     await writeRegistry({ aa: { workspace: '/ws/a', port: a.port, pid: process.pid, mode: 'full', host: '127.0.0.1' } })
-    const views = await scanWorkspaces(ctx, registryPath)
+    const views = await scanWorkspaces(ctx, registryPath, { codebasesPath: absentCodebases })
     expect(views).toHaveLength(1)
     expect(views[0]!.live).toBe(true)
     expect(views[0]!.workspace).toBe('/ws/a')
@@ -155,7 +157,7 @@ describe('scanWorkspaces', () => {
   it('marks a dead daemon offline with a reason, not dropping the row', async () => {
     // Port 1 is essentially never listening; isDaemonAlive TCP probe fails.
     await writeRegistry({ bb: { workspace: '/ws/b', port: 1, mode: 'full', host: '127.0.0.1' } })
-    const views = await scanWorkspaces(ctx, registryPath)
+    const views = await scanWorkspaces(ctx, registryPath, { codebasesPath: absentCodebases })
     expect(views).toHaveLength(1)
     expect(views[0]!.live).toBe(false)
     expect(views[0]!.error).toMatch(/not alive/)
@@ -170,7 +172,7 @@ describe('scanWorkspaces', () => {
     a.server.removeAllListeners('request')
     a.server.on('request', (_req, res) => { res.statusCode = 500; res.end() })
     await writeRegistry({ cc: { workspace: '/ws/c', port: a.port, mode: 'full', host: '127.0.0.1' } })
-    const views = await scanWorkspaces(ctx, registryPath)
+    const views = await scanWorkspaces(ctx, registryPath, { codebasesPath: absentCodebases })
     // R3: the HTTP /v1/status probe returns non-2xx → daemon not alive.
     expect(views[0]!.live).toBe(false)
     expect(views[0]!.status).toBeUndefined()
@@ -183,7 +185,7 @@ describe('scanWorkspaces', () => {
       live: { workspace: '/ws/a', port: a.port, mode: 'full', host: '127.0.0.1' },
       dead: { workspace: '/ws/dead', port: 2, mode: 'full', host: '127.0.0.1' },
     })
-    const views = await scanWorkspaces(ctx, registryPath)
+    const views = await scanWorkspaces(ctx, registryPath, { codebasesPath: absentCodebases })
     expect(views).toHaveLength(2)
     const byWs = Object.fromEntries(views.map(v => [v.workspace, v]))
     expect(byWs['/ws/a']!.live).toBe(true)
@@ -194,7 +196,7 @@ describe('scanWorkspaces', () => {
   it('does not treat a slow /v1/status as alive (HTTP probe aborts → not alive)', async () => {
     const a = await startDaemon({ statusDelayMs: 500 })
     await writeRegistry({ tt: { workspace: '/ws/t', port: a.port, mode: 'full', host: '127.0.0.1' } })
-    const views = await scanWorkspaces(ctx, registryPath, { statusTimeoutMs: 50 })
+    const views = await scanWorkspaces(ctx, registryPath, { statusTimeoutMs: 50, codebasesPath: absentCodebases })
     // R3: no pid → TCP listens, but the HTTP /v1/status probe aborts at 50ms → not alive.
     expect(views[0]!.live).toBe(false)
     expect(views[0]!.status).toBeUndefined()
@@ -204,7 +206,7 @@ describe('scanWorkspaces', () => {
   it('marks a live row degraded when the second status fetch fails intermittently', async () => {
     const a = await startDaemon({ failSecondStatus: true })
     await writeRegistry({ dd: { workspace: '/ws/d', port: a.port, pid: process.pid, mode: 'full', host: '127.0.0.1' } })
-    const views = await scanWorkspaces(ctx, registryPath)
+    const views = await scanWorkspaces(ctx, registryPath, { codebasesPath: absentCodebases })
     expect(views[0]!.live).toBe(true)
     expect(views[0]!.degraded).toBe(true)
     expect(views[0]!.degradedReason).toMatch(/second status probe|intermittent/i)
@@ -217,7 +219,7 @@ describe('scanWorkspaces', () => {
   it('marks a live row degraded on an anomalous index metric, keeping status', async () => {
     const a = await startDaemon({ status: { indexed_files: 10, total_chunks: 0, fully_ready: true } })
     await writeRegistry({ ee: { workspace: '/ws/e', port: a.port, pid: process.pid, mode: 'full', host: '127.0.0.1' } })
-    const views = await scanWorkspaces(ctx, registryPath)
+    const views = await scanWorkspaces(ctx, registryPath, { codebasesPath: absentCodebases })
     expect(views[0]!.live).toBe(true)
     expect(views[0]!.degraded).toBe(true)
     expect(views[0]!.degradedReason).toMatch(/total_chunks/)
@@ -228,7 +230,7 @@ describe('scanWorkspaces', () => {
   it('does not mark normal first indexing degraded', async () => {
     const a = await startDaemon({ status: { indexed_files: 5, total_chunks: 10, fully_ready: false, reindex_in_progress: true } })
     await writeRegistry({ ff: { workspace: '/ws/f', port: a.port, pid: process.pid, mode: 'full', host: '127.0.0.1' } })
-    const views = await scanWorkspaces(ctx, registryPath)
+    const views = await scanWorkspaces(ctx, registryPath, { codebasesPath: absentCodebases })
     expect(views[0]!.live).toBe(true)
     expect(views[0]!.degraded).toBeUndefined()
     expect(views[0]!.degradedReason).toBeUndefined()
@@ -238,7 +240,7 @@ describe('scanWorkspaces', () => {
   it('timeout row keeps reason/error and is not degraded', async () => {
     const a = await startDaemon({ statusDelayMs: 500 })
     await writeRegistry({ gg: { workspace: '/ws/g', port: a.port, pid: process.pid, mode: 'full', host: '127.0.0.1' } })
-    const views = await scanWorkspaces(ctx, registryPath, { statusTimeoutMs: 50 })
+    const views = await scanWorkspaces(ctx, registryPath, { statusTimeoutMs: 50, codebasesPath: absentCodebases })
     expect(views[0]!.live).toBe(false)
     expect(views[0]!.reason).toBe('HTTP_PROBE_UNREACHABLE')
     expect(views[0]!.degraded).toBeUndefined()

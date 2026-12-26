@@ -1,6 +1,6 @@
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { existsSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   healLocalCodebase,
@@ -54,12 +54,15 @@ describe('Local daemon startup serialization and concurrency lock', () => {
   })
 
   function makeLocalEntry(slug: string, overrides: Partial<CodebaseEntry> = {}): CodebaseEntry {
+    // Real temp directories: healLocalCodebase stats the served directory
+    // after a dead probe and before spawning.
+    mkdirSync(join(dir, slug), { recursive: true })
     return {
       id: slug,
       slug,
       type: 'local',
-      path: `/home/csy/Work/${slug}`,
-      workspace: `/home/csy/Work/${slug}`,
+      path: join(dir, slug),
+      workspace: join(dir, slug),
       serverName: `vectr_${slug}`,
       localPort: 8766,
       status: 'down',
@@ -95,12 +98,12 @@ describe('Local daemon startup serialization and concurrency lock', () => {
     expect(probe).toHaveBeenCalledWith({
       host: '127.0.0.1',
       port: 8766,
-      workspace: '/home/csy/Work/demo1',
+      workspace: join(dir, 'demo1'),
     })
   })
 
   it('falls back to entry.path for DaemonAliveProbe when workspace is omitted', async () => {
-    const entryWithoutWorkspace = makeLocalEntry('demo2', { path: '/home/csy/Work/demo2' })
+    const entryWithoutWorkspace = makeLocalEntry('demo2', { path: join(dir, 'demo2') })
     delete entryWithoutWorkspace.workspace
     saveCodebases(metaPath, [entryWithoutWorkspace])
 
@@ -122,7 +125,7 @@ describe('Local daemon startup serialization and concurrency lock', () => {
     expect(probe).toHaveBeenCalledWith({
       host: '127.0.0.1',
       port: 8766,
-      workspace: '/home/csy/Work/demo2',
+      workspace: join(dir, 'demo2'),
     })
   })
 
@@ -147,7 +150,7 @@ describe('Local daemon startup serialization and concurrency lock', () => {
     })
 
     const spawnRunner: SpawnRunner = (_cmd, args) => {
-      const isA = args.includes('/home/csy/Work/codebase-a')
+      const isA = args.includes(join(dir, 'codebase-a'))
       const slug = isA ? 'codebase-a' : 'codebase-b'
       const port = isA ? 8765 : 8766
 
@@ -221,7 +224,7 @@ describe('Local daemon startup serialization and concurrency lock', () => {
     saveCodebases(metaPath, [e1, e2])
 
     const spawnRunner: SpawnRunner = (_cmd, args) => {
-      const is1 = args.includes('/home/csy/Work/start-1')
+      const is1 = args.includes(join(dir, 'start-1'))
       const port = is1 ? 8771 : 8772
 
       const promise = (async () => {
@@ -289,7 +292,7 @@ describe('Local daemon startup serialization and concurrency lock', () => {
     saveCodebases(metaPath, [e1, e2])
 
     const spawnRunner: SpawnRunner = (_cmd, args) => {
-      const isFail = args.includes('/home/csy/Work/fail-codebase')
+      const isFail = args.includes(join(dir, 'fail-codebase'))
       if (isFail) {
         return {
           promise: Promise.resolve({
@@ -439,6 +442,9 @@ describe('startupHeal sequential execution in src/index.ts', () => {
     dir = join(tmpdir(), `vectr-startup-loop-test-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
     codebasesPath = join(dir, 'codebases.json')
     instancesPath = join(dir, 'instances.json')
+    // The heal existence guard (probe -> statSync -> spawn) requires real
+    // directories; fake /home/csy/Work paths would be correctly skipped.
+    for (const name of ['proj-1', 'proj-2', 'proj-3']) mkdirSync(join(dir, name), { recursive: true })
   })
 
   afterEach(() => {
@@ -450,8 +456,8 @@ describe('startupHeal sequential execution in src/index.ts', () => {
       id: 'proj-1',
       slug: 'proj-1',
       type: 'local' as const,
-      path: '/home/csy/Work/proj-1',
-      workspace: '/home/csy/Work/proj-1',
+      path: join(dir, 'proj-1'),
+      workspace: join(dir, 'proj-1'),
       serverName: 'vectr_proj-1',
       localPort: 8791,
       status: 'down' as const,
@@ -460,8 +466,8 @@ describe('startupHeal sequential execution in src/index.ts', () => {
       id: 'proj-2',
       slug: 'proj-2',
       type: 'local' as const,
-      path: '/home/csy/Work/proj-2',
-      workspace: '/home/csy/Work/proj-2',
+      path: join(dir, 'proj-2'),
+      workspace: join(dir, 'proj-2'),
       serverName: 'vectr_proj-2',
       localPort: 8792,
       status: 'down' as const,
@@ -470,8 +476,8 @@ describe('startupHeal sequential execution in src/index.ts', () => {
       id: 'proj-3',
       slug: 'proj-3',
       type: 'local' as const,
-      path: '/home/csy/Work/proj-3',
-      workspace: '/home/csy/Work/proj-3',
+      path: join(dir, 'proj-3'),
+      workspace: join(dir, 'proj-3'),
       serverName: 'vectr_proj-3',
       localPort: 8793,
       status: 'down' as const,

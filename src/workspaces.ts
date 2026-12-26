@@ -21,7 +21,7 @@
  * @module dsh-vectr-client/workspaces
  */
 
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -29,7 +29,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { readInstancesFile, type InstanceEntry, type InstancesFile } from './registry'
 import { normalizeMode } from './domain/rules'
 import { DEFAULT_TCP_TIMEOUT_MS, diagnoseDaemon, evaluateDegradation, fetchStatus, normalizeWorkspacePath, type SkipReason, type VectrStatus } from './probe'
-import { DEFAULT_CODEBASES_FILE, loadCodebases } from './codebases'
+import { daemonDirectoryOf, DEFAULT_CODEBASES_FILE, loadCodebases, type CodebaseEntry } from './codebases'
 
 // Re-exported so existing importers (and tests) keep resolving VectrStatus
 // from this module without a Cordis/config dependency on the probe layer.
@@ -198,8 +198,10 @@ export async function scanWorkspaces(
   // record here, which is what the console needs to distinguish.
   const codebasesPath = opts.codebasesPath ?? DEFAULT_CODEBASES_FILE
   const registeredPaths = new Set<string>()
+  let registeredEntries: CodebaseEntry[] = []
   try {
-    for (const entry of loadCodebases(codebasesPath)) {
+    registeredEntries = loadCodebases(codebasesPath)
+    for (const entry of registeredEntries) {
       for (const p of [entry.path, entry.workspace]) {
         if (typeof p === 'string' && p !== '') registeredPaths.add(normalizeWorkspacePath(p))
       }
@@ -301,8 +303,6 @@ export async function scanWorkspaces(
   // workspace that was added but never started stays invisible. Registry
   // records win a path collision — they carry the real daemon state.
   const discovered = opts.discover?.() ?? []
-  if (discovered.length === 0) return views
-
   const titleByPath = new Map<string, string>()
   for (const root of discovered) {
     if (root.title !== undefined) titleByPath.set(normalizeWorkspacePath(root.workspace), root.title)
@@ -324,6 +324,35 @@ export async function scanWorkspaces(
       registered: isRegistered(root.workspace),
       reason: 'not started',
       error: 'daemon not started',
+    } satisfies WorkspaceView)
+  }
+
+  // Registered-only local codebases: in vectr-codebases.json but with no
+  // registry record and no discovery row (e.g. libtlv, whose instances.json
+  // record was pruned). Without this they are invisible in the console even
+  // though the user registered them. Keyed on the daemon directory
+  // (`entry.path`), the same spelling the registry keys by.
+  for (const entry of registeredEntries) {
+    if (entry.type !== 'local') continue
+    const dir = daemonDirectoryOf(entry)
+    if (typeof dir !== 'string' || dir === '') continue
+    const key = normalizeWorkspacePath(dir)
+    if (seen.has(key)) continue
+    seen.add(key)
+    let missing = false
+    try {
+      const stat = statSync(dir, { throwIfNoEntry: false })
+      missing = stat === undefined || !stat.isDirectory()
+    } catch {
+      missing = true
+    }
+    titled.push({
+      workspace: dir,
+      ...(typeof entry.localPort === 'number' ? { port: entry.localPort } : {}),
+      live: false,
+      registered: true,
+      reason: 'not started',
+      error: missing ? `no such workspace directory: ${dir}` : (entry.error ?? 'daemon not started'),
     } satisfies WorkspaceView)
   }
   return titled

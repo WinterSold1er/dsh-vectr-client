@@ -196,6 +196,12 @@ describe('create local', () => {
     }
     await expect(createCodebase(deps, metaPath, { type: 'local', path: '/w', slug: 'x' }))
       .rejects.toThrow(/exit 1/)
+    // Fail-closed: a failed create must not leave a ghost error entry
+    // occupying the slug/serverName, so a retry reaches the spawn again
+    // instead of being rejected as "already in use".
+    expect(loadCodebases(metaPath)).toEqual([])
+    await expect(createCodebase(deps, metaPath, { type: 'local', path: '/w', slug: 'x' }))
+      .rejects.toThrow(/exit 1/)
     expect(loadCodebases(metaPath)).toEqual([])
   })
 
@@ -829,12 +835,14 @@ describe('concurrency + port guards (P4)', () => {
       sshRunner: makeSshRunner([]),
       credStore: makeCredStore(),
     }
+    await mkdir(join(dir, 'w1'), { recursive: true })
+    await mkdir(join(dir, 'w2'), { recursive: true })
     const e1: CodebaseEntry = {
       id: 'l1',
       slug: 'l1',
       type: 'local',
-      path: '/w1',
-      workspace: '/w1',
+      path: join(dir, 'w1'),
+      workspace: join(dir, 'w1'),
       serverName: 'vectr_l1',
       localPort: 8766,
       status: 'down',
@@ -843,8 +851,8 @@ describe('concurrency + port guards (P4)', () => {
       id: 'l2',
       slug: 'l2',
       type: 'local',
-      path: '/w2',
-      workspace: '/w2',
+      path: join(dir, 'w2'),
+      workspace: join(dir, 'w2'),
       serverName: 'vectr_l2',
       localPort: 8767,
       status: 'down',

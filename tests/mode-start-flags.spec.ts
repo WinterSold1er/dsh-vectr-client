@@ -50,6 +50,7 @@ let modesPath = ''
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'vt-flags-'))
   modesPath = join(dir, 'vectr-modes.json')
+  mkdirSync(join(dir, 'demo'), { recursive: true })
   _resetLocalDaemonLockForTests()
 })
 
@@ -127,7 +128,7 @@ const deadProbe = async () => false
 describe('startup heal -> `vectr start` argv honors the remembered mode', () => {
   it('reads the mode off the real store file and emits --memory-only (the incident path)', async () => {
     const metaPath = join(dir, 'codebases.json')
-    const entry = localEntry()
+    const entry = localEntry({ path: join(dir, 'demo') })
     // Production wires `modeLookup` straight to the store file (buildCodebaseDeps).
     writeMode(modesPath, entry.path, 'memory_only')
     const { deps, calls } = makeDeps(undefined, d => lookupMode(modesPath, d))
@@ -136,7 +137,7 @@ describe('startup heal -> `vectr start` argv honors the remembered mode', () => 
 
     expect(verdict).toBe('started')
     expect(calls).toHaveLength(1)
-    expect(calls[0]?.args).toEqual(['start', '--path', '/home/csy/Work/demo', '--memory-only', '--json'])
+    expect(calls[0]?.args).toEqual(['start', '--path', join(dir, 'demo'), '--memory-only', '--json'])
   })
 
   it('carries the flag through the heal chain, not just a direct startLocalDaemon call', async () => {
@@ -152,28 +153,28 @@ describe('startup heal -> `vectr start` argv honors the remembered mode', () => 
 
   it('emits --search-only for a remembered search_only workspace', async () => {
     const metaPath = join(dir, 'codebases.json')
-    const entry = localEntry()
+    const entry = localEntry({ path: join(dir, 'demo') })
     writeMode(modesPath, entry.path, 'search_only')
     const { deps, calls } = makeDeps(undefined, d => lookupMode(modesPath, d))
 
     await healLocalCodebase(deps, metaPath, entry, deadProbe)
 
-    expect(calls[0]?.args).toEqual(['start', '--path', '/home/csy/Work/demo', '--search-only', '--json'])
+    expect(calls[0]?.args).toEqual(['start', '--path', join(dir, 'demo'), '--search-only', '--json'])
   })
 
   it('behaviour parity: with no mode record anywhere, NO flag is emitted at all', async () => {
     const metaPath = join(dir, 'codebases.json')
-    const entry = localEntry()
+    const entry = localEntry({ path: join(dir, 'demo') })
 
     // (a) no modeLookup seam at all (tests / direct use).
     const plain = makeDeps(undefined)
     await healLocalCodebase(plain.deps, metaPath, entry, deadProbe)
-    expect(plain.calls[0]?.args).toEqual(['start', '--path', '/home/csy/Work/demo', '--json'])
+    expect(plain.calls[0]?.args).toEqual(['start', '--path', join(dir, 'demo'), '--json'])
 
     // (b) modeLookup wired to an empty store — still no flag.
     const empty = makeDeps(undefined, d => lookupMode(modesPath, d))
     await healLocalCodebase(empty.deps, metaPath, entry, deadProbe)
-    expect(empty.calls[0]?.args).toEqual(['start', '--path', '/home/csy/Work/demo', '--json'])
+    expect(empty.calls[0]?.args).toEqual(['start', '--path', join(dir, 'demo'), '--json'])
     expect(readModes(modesPath)).toEqual({})
   })
 

@@ -222,14 +222,16 @@ describe('codebases /:slug/start post-start probe (production wiring)', () => {
     expect(res.code).toBe(500)
     expect(JSON.parse(res.body)).toMatchObject({ ok: false })
     expect(JSON.parse(res.body).error).toContain('daemon not ready')
-    const [written] = JSON.parse(readFileSync(codebasesPath, 'utf8')) as Array<{ status: string }>
-    expect(written?.status).toBe('down')
+    const [written] = JSON.parse(readFileSync(codebasesPath, 'utf8')) as Array<{ status: string, error?: string }>
+    expect(written?.status).toBe('error')
+    expect(written?.error).toContain('daemon not ready')
   })
 
   it('bounds a hung vectr start by the configured cliTimeoutMs and does not write up', async () => {
     // The route must forward cliTimeoutMs as the spawn timeout: a `vectr`
     // that never exits is killed after 150ms (not after the 30s default),
-    // surfaced as a 500, and nothing is persisted. `sleep` dies on the
+    // surfaced as a 500, and persisted as status:'error' (never 'up').
+    // `sleep` dies on the
     // SIGTERM escalation.
     const ws = join(tmp, 'demo')
     mkdirSync(ws)
@@ -247,8 +249,9 @@ describe('codebases /:slug/start post-start probe (production wiring)', () => {
     // spawn is the elapsed bound — the 30s default would not return here.
     expect(JSON.parse(res.body).error).toContain('was killed (SIGTERM)')
     expect(elapsed).toBeLessThan(5_000)
-    const [written] = JSON.parse(readFileSync(codebasesPath, 'utf8')) as Array<{ status: string }>
-    expect(written?.status).toBe('down')
+    const [written] = JSON.parse(readFileSync(codebasesPath, 'utf8')) as Array<{ status: string, error?: string }>
+    expect(written?.status).toBe('error')
+    expect(written?.error).toContain('SIGTERM')
   })
 })
 

@@ -119,7 +119,7 @@ describe('discoverWorkspaceRoots', () => {
 
 describe('scanWorkspaces union', () => {
   it('keeps the registry-only behaviour when no discovery source is injected', async () => {
-    const views = await scanWorkspaces(ctx, join(tmp, 'absent-instances.json'))
+    const views = await scanWorkspaces(ctx, join(tmp, 'absent-instances.json'), { codebasesPath: join(tmp, 'absent-codebases.json') })
     expect(views).toEqual([])
   })
 
@@ -162,6 +162,7 @@ describe('scanWorkspaces union', () => {
 
     const views = await scanWorkspaces(ctx, registryPath, {
       discover: () => discoverWorkspaceRoots(dshPath),
+      codebasesPath: join(tmp, 'absent-codebases.json'),
     })
 
     expect(views).toHaveLength(1)
@@ -182,6 +183,7 @@ describe('scanWorkspaces union', () => {
 
     const views = await scanWorkspaces(ctx, registryPath, {
       discover: () => discoverWorkspaceRoots(dshPath),
+      codebasesPath: join(tmp, 'absent-codebases.json'),
     })
 
     expect(views).toHaveLength(1)
