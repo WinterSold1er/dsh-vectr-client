@@ -59,15 +59,75 @@ export interface DiscoveredWorkspace {
   title?: string
 }
 
+/** `true` when `value` is a non-empty absolute path string. */
+function isUsableAbsolutePath(value: unknown): value is string {
+  return typeof value === 'string' && value !== '' && isAbsolute(value)
+}
+
+/**
+ * Look up an environment by id in `tables.environments`, which may be a
+ * dict keyed by environment id or an array of environment records. Array
+ * records carry their id in `id` (falling back to `environmentId`, `key`
+ * or `uuid`). Missing or malformed containers yield `undefined` — never throw.
+ */
+function findEnvironment(environments: unknown, id: unknown): unknown {
+  if (typeof id !== 'string' || id === '') return undefined
+  if (Array.isArray(environments)) {
+    return environments.find((entry) => {
+      if (typeof entry !== 'object' || entry === null) return false
+      const record = entry as Record<string, unknown>
+      return record['id'] === id || record['environmentId'] === id
+        || record['key'] === id || record['uuid'] === id
+    })
+  }
+  if (typeof environments === 'object' && environments !== null) {
+    return (environments as Record<string, unknown>)[id]
+  }
+  return undefined
+}
+
+/**
+ * Resolve a v3 workspace's root through its default environment:
+ * `environments[defaultEnvironmentId].resources[]` → the first resource
+ * with `kind === 'dir'` and a non-empty absolute `path`. Any missing or
+ * malformed step (no id, no environment, non-array resources, no usable
+ * `dir` resource) yields `undefined` so the caller skips the record.
+ */
+function resolveEnvironmentDirPath(environments: unknown, id: unknown): string | undefined {
+  const environment = findEnvironment(environments, id)
+  if (typeof environment !== 'object' || environment === null) return undefined
+  const resources = (environment as { resources?: unknown }).resources
+  if (!Array.isArray(resources)) return undefined
+  for (const resource of resources) {
+    if (typeof resource !== 'object' || resource === null) continue
+    const entry = resource as { kind?: unknown; path?: unknown }
+    if (entry.kind === 'dir' && isUsableAbsolutePath(entry.path)) return entry.path
+  }
+  return undefined
+}
+
 /**
  * Read every workspace root DSH records, best-effort.
  *
- * The source is the DSH unit store `{ tables: { workspaces: { <id>: { path,
- * title } } } }`. Discovery is decoration for the console, never a blocker: a
- * missing, unreadable or unparseable file degrades to an empty list and reports
- * through `onError` (production: the logger) instead of throwing. A workspace
- * whose `path` is absent, empty or relative is skipped — it cannot be served by
- * a daemon.
+ * The source is the DSH unit store `tables.workspaces`. Two schemas occur:
+ *
+ * - Unit v3 (current): `workspaces` is a dict keyed by workspace id whose
+ *   records carry `title` / `defaultEnvironmentId` / `sessionIds` but no
+ *   `path`; the root lives in
+ *   `tables.environments[defaultEnvironmentId].resources[]` as the first
+ *   resource with `kind: 'dir'`.
+ * - Legacy: records carry a direct `path`.
+ *
+ * `tables.workspaces` and `tables.environments` may each be a dict or an
+ * array. Each record resolves via its own `path` first (when it is a
+ * non-empty absolute path), falling back to the v3 environment lookup.
+ * Records that resolve to no usable path — missing/malformed
+ * environments, missing `defaultEnvironmentId`, no `dir` resource, or a
+ * relative/empty path — are skipped individually, never thrown on.
+ *
+ * Discovery is decoration for the console, never a blocker: a missing,
+ * unreadable or unparseable file degrades to an empty list and reports
+ * through `onError` (production: the logger) instead of throwing.
  *
  * @param filePath - absolute path of DSH's `workspace.json`.
  * @param onError - diagnostic sink for the degradation paths.
@@ -91,21 +151,28 @@ export function discoverWorkspaceRoots(
     onError?.(error)
     return []
   }
-  const table = (parsed as { tables?: { workspaces?: unknown } } | null)?.tables?.workspaces
-  if (typeof table !== 'object' || table === null || Array.isArray(table)) return []
+  const tables = (parsed as { tables?: { workspaces?: unknown; environments?: unknown } } | null)?.tables
+  const table = tables?.workspaces
+  if (typeof table !== 'object' || table === null) return []
+  const records: unknown[] = Array.isArray(table)
+    ? table
+    : Object.values(table as Record<string, unknown>)
 
   const roots: DiscoveredWorkspace[] = []
   const seen = new Set<string>()
-  for (const record of Object.values(table as Record<string, unknown>)) {
-    const path = (record as { path?: unknown } | null)?.path
-    if (typeof path !== 'string' || path === '' || !isAbsolute(path)) continue
+  for (const record of records) {
+    if (typeof record !== 'object' || record === null) continue
+    const entry = record as { path?: unknown; title?: unknown; defaultEnvironmentId?: unknown }
+    const path = isUsableAbsolutePath(entry.path)
+      ? entry.path
+      : resolveEnvironmentDirPath(tables?.environments, entry.defaultEnvironmentId)
+    if (path === undefined) continue
     const key = normalizeWorkspacePath(path)
     if (seen.has(key)) continue
     seen.add(key)
-    const title = (record as { title?: unknown }).title
     roots.push({
       workspace: path,
-      ...(typeof title === 'string' && title.trim() !== '' ? { title: title.trim() } : {}),
+      ...(typeof entry.title === 'string' && entry.title.trim() !== '' ? { title: entry.title.trim() } : {}),
     })
   }
   return roots

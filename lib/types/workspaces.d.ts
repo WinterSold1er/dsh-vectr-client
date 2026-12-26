@@ -39,12 +39,25 @@ export interface DiscoveredWorkspace {
 /**
  * Read every workspace root DSH records, best-effort.
  *
- * The source is the DSH unit store `{ tables: { workspaces: { <id>: { path,
- * title } } } }`. Discovery is decoration for the console, never a blocker: a
- * missing, unreadable or unparseable file degrades to an empty list and reports
- * through `onError` (production: the logger) instead of throwing. A workspace
- * whose `path` is absent, empty or relative is skipped — it cannot be served by
- * a daemon.
+ * The source is the DSH unit store `tables.workspaces`. Two schemas occur:
+ *
+ * - Unit v3 (current): `workspaces` is a dict keyed by workspace id whose
+ *   records carry `title` / `defaultEnvironmentId` / `sessionIds` but no
+ *   `path`; the root lives in
+ *   `tables.environments[defaultEnvironmentId].resources[]` as the first
+ *   resource with `kind: 'dir'`.
+ * - Legacy: records carry a direct `path`.
+ *
+ * `tables.workspaces` and `tables.environments` may each be a dict or an
+ * array. Each record resolves via its own `path` first (when it is a
+ * non-empty absolute path), falling back to the v3 environment lookup.
+ * Records that resolve to no usable path — missing/malformed
+ * environments, missing `defaultEnvironmentId`, no `dir` resource, or a
+ * relative/empty path — are skipped individually, never thrown on.
+ *
+ * Discovery is decoration for the console, never a blocker: a missing,
+ * unreadable or unparseable file degrades to an empty list and reports
+ * through `onError` (production: the logger) instead of throwing.
  *
  * @param filePath - absolute path of DSH's `workspace.json`.
  * @param onError - diagnostic sink for the degradation paths.
